@@ -23,6 +23,57 @@
 
       HTML is table-based with inline styles only - email clients do not
       reliably support CSS classes or stylesheets.
+
+      ===================================================================
+      HTML ESCAPING - DO NOT ADD MANUAL ESCAPING HERE
+      ===================================================================
+      The IIQ 8.5 System Configuration guide, "IdentityIQ Email Templates >
+      HTML Escaping", documents this as HTML-entity escaping:
+
+        "For security reasons, all HTML strings passed into a HTML email
+         template using variables have their HTML escaped."
+        "HTML content that is part of the template body itself is not
+         escaped."
+
+      LAB-VERIFIED (2026-08-22, IIQ 8.5, this exact template, the
+      ${comments} variable in "Orphan Correlation Result"): submitting
+      <a href="http://example.com">click</a> as an approver comment and
+      reading the RAW email source (not the rendered view - Gmail "Show
+      original") showed neither a live <a href> tag NOR the entity-escaped
+      form the doc above describes (which would read as visible literal
+      text like &lt;a href="..."&gt;click&lt;/a&gt;). The tag was removed
+      entirely and only its inner text survived ("click"). So for this
+      variable the observed behaviour is tag-STRIPPING, not entity-
+      escaping - a different mechanism than the doc describes, though the
+      security OUTCOME the doc promises (no live injected link) still
+      held. Do not assume the doc's entity-escaping description is
+      literally what happens for every variable/context; what matters
+      operationally is that this was empirically re-verified safe here.
+
+      Adding a manual escape (e.g. $var.replace("<","&lt;")) is still
+      wrong: if IIQ's own handling ever does entity-escape a value,
+      double-escaping makes '&lt;' show up literally on screen.
+
+      Two rules keep the automatic escaping working - both matter:
+
+        1. The <Body> CDATA must OPEN with <html>. Never put Velocity
+           (#set, #if, ##comment) before the <html> tag. IIQ decides
+           whether a template is HTML by inspecting the leading content;
+           VTL in front of it has caused mis-detection (see the 8.5
+           release notes, "HTML EmailTemplates are accurately determined
+           to be HTML when Velocity code precedes the HTML tag"). A
+           template not detected as HTML is NOT escaped - which is the
+           exact exposure this note exists to prevent - and additionally
+           renders as plain text. This plugin supports IIQ 8.1+, so do
+           not assume the fixed behaviour is present.
+
+        2. Never introduce the legacy $(variableName) syntax. Per the
+           same guide, if $(...) appears ANYWHERE in a template, the
+           whole template bypasses Velocity and every #if/#set below is
+           printed literally.
+
+      Verified against the shipped templates: both Bodies open with
+      <html>, and neither contains $(...).
   -->
   <EmailTemplate name="Orphan Correlation Approval Request">
     <Description>
@@ -32,8 +83,7 @@
     </Description>
     <!-- No <From> - IIQ uses the system sender configured in Global Settings > Notifications -->
     <Subject>Action Required: Orphan Account Correlation Approval for ${orcIdentityDisplay}</Subject>
-    <Body><![CDATA[
-<html>
+    <Body><![CDATA[<html>
 <body style="margin:0;padding:0;">
 <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f4f5f7;padding:24px 0;">
   <tr>
@@ -196,8 +246,7 @@
     </Description>
     <!-- No <From> - IIQ uses the system sender configured in Global Settings > Notifications -->
     <Subject>Orphan Correlation ${decision}: ${nativeIdentity} -- ${identityDisplayName}</Subject>
-    <Body><![CDATA[
-<html>
+    <Body><![CDATA[<html>
 <body style="margin:0;padding:0;">
 <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f4f5f7;padding:24px 0;">
   <tr>

@@ -42,6 +42,11 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     // and (in scan) to detect accounts that already have a pending approval.
     private static final String CASE_PREFIX    = "Orphan Correlation Approval: ";
 
+    // Fallback approver workgroup. MUST match the initializer of the
+    // orcFallbackApproverGroup variable in Workflow-OrphanCorrelationApproval
+    // and the Identity name in Workgroup-ServiceAccountApprovers.xml.
+    private static final String FALLBACK_APPROVER_GROUP = "ServiceAccount-Approvers";
+
     // ---- Configurable account-attribute candidate lists (Compass-generic) ----
     // The matching engine resolves each "logical field" (email, login, first/last
     // name, display name) from the FIRST non-empty account attribute in these
@@ -223,11 +228,11 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
             Application app = ctx.getObjectByName(Application.class, appName);
             if (app == null) {
-                log.error("OrphanCorrelatorResource: Application [" + appName + "] not found.");
+                log.error("OrphanCorrelatorResource: Application [" + forLog(appName) + "] not found.");
                 return jsonError(Response.Status.NOT_FOUND, "Application not found: " + appName);
             }
             if (app.isAuthoritative()) {
-                log.warn("OrphanCorrelatorResource: refusing to scan authoritative application [" + appName + "]");
+                log.warn("OrphanCorrelatorResource: refusing to scan authoritative application [" + forLog(appName) + "]");
                 return jsonError(Response.Status.BAD_REQUEST,
                         "Cannot scan authoritative application [" + appName + "]. "
                         + "Authoritative apps drive identity creation and must not be re-correlated.");
@@ -634,6 +639,13 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     @RequiredRight("CorrelateOrphanAccount")
     public Response correlate(Map<String, String> body) {
 
+        if (body == null) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity("{\"error\":\"Request body is required\"}")
+                    .type(MediaType.APPLICATION_JSON)
+                    .build();
+        }
+
         String nativeIdentity = body.get("nativeIdentity");
         String appName        = body.get("applicationName");
         String identityName   = body.get("identityName");
@@ -641,16 +653,21 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         String scoreStr       = body.get("score");
         String matchDetail    = body.get("matchDetail");
 
-        log.info("OrphanCorrelatorResource: correlate() called for nativeIdentity=["
-                 + nativeIdentity + "] identityName=[" + identityName + "]");
-
+        // SECURITY (SailPoint review): validate FIRST, then log. The previous order
+        // wrote attacker-controlled request fields to sailpoint.log before any check
+        // ran, so a rejected request could still inject forged lines into the log.
+        // forLog() strips control characters and bounds the length.
         if (Util.isNullOrEmpty(nativeIdentity) || Util.isNullOrEmpty(appName)
                 || Util.isNullOrEmpty(identityName)) {
+            log.warn("OrphanCorrelatorResource: correlate() rejected - missing required fields.");
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity("{\"error\":\"nativeIdentity, applicationName and identityName are required\"}")
                     .type(MediaType.APPLICATION_JSON)
                     .build();
         }
+
+        log.info("OrphanCorrelatorResource: correlate() called for nativeIdentity=["
+                 + forLog(nativeIdentity) + "] identityName=[" + forLog(identityName) + "]");
 
         try {
             SailPointContext ctx = getContext();
@@ -711,6 +728,17 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             int ok = 0, failed = 0;
             List<Map<String, Object>> results = new ArrayList<Map<String, Object>>();
             for (Map<String, String> it : items) {
+                // A null/malformed element must not abort the rest of the batch -
+                // report it as a failed item instead of letting it throw out to the
+                // outer catch, which would turn the whole request into a 500.
+                if (it == null) {
+                    Map<String, Object> r = new HashMap<String, Object>();
+                    r.put("status", "error");
+                    r.put("error", "Bulk item was null or malformed.");
+                    results.add(r);
+                    failed++;
+                    continue;
+                }
                 Map<String, Object> r = correlateOne(ctx,
                         it.get("nativeIdentity"), it.get("applicationName"),
                         it.get("identityName"), it.get("strategy"),
@@ -816,13 +844,49 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             String    serverScore   = (verified != null) ? String.valueOf(verified.score) : null;
             String    serverReasons = (verified != null) ? joinCsv(verified.reasons)       : null;
 
+            // SECURITY (SailPoint review, "must change"): matchThreshold has to be
+            // enforced on the SERVER, not only in the UI. Previously the screen
+            // gated one-click correlate on (score >= matchThreshold) but this API
+            // did not, so a hand-crafted POST to /orphan/correlate or
+            // /orphan/correlate-bulk could link an account at ANY score - silently
+            // bypassing the guardrail the README advertises.
+            //
+            // Fail CLOSED: recomputeScore() returns null only on an exception or a
+            // missing link/identity, i.e. we could not establish the match quality.
+            // Correlating blind in that state is exactly what this check exists to
+            // prevent, so refuse rather than fall back to the client-asserted score
+            // (which is attacker-controlled on a hand-crafted request).
+            int minScore = settingInt(SETTING_MATCH_THRESHOLD, 70);
+            if (verified == null) {
+                log.warn("OrphanCorrelatorResource: refusing correlate of [" + forLog(nativeIdentity)
+                         + "] to [" + forLog(identityName) + "] - server-side score verification"
+                         + " unavailable, cannot confirm the match clears the threshold.");
+                r.put("status", "error");
+                r.put("error", "The match score could not be verified on the server, so the"
+                        + " correlation was refused. Re-run the scan and try again.");
+                return r;
+            }
+            if (verified.score < minScore) {
+                log.warn("OrphanCorrelatorResource: refusing correlate of [" + forLog(nativeIdentity)
+                         + "] to [" + forLog(identityName) + "] - verified score " + verified.score
+                         + " is below the configured matchThreshold " + minScore + ".");
+                r.put("status",         "error");
+                r.put("verifiedScore",  serverScore);
+                r.put("matchThreshold", Integer.valueOf(minScore));
+                r.put("error", "Verified match score " + verified.score + "/100 is below the"
+                        + " configured threshold of " + minScore + "/100. Correlation refused."
+                        + " Send this match for approval instead, or lower the matchThreshold"
+                        + " setting if this is expected.");
+                return r;
+            }
+
             orphanLink.setIdentity(targetIdentity);
             ctx.saveObject(orphanLink);
             ctx.saveObject(targetIdentity);
             ctx.commitTransaction();
 
-            log.info("OrphanCorrelatorResource: re-pointed link [" + nativeIdentity
-                     + "] from dummy [" + dummyName + "] to identity [" + identityName + "]");
+            log.info("OrphanCorrelatorResource: re-pointed link [" + forLog(nativeIdentity)
+                     + "] from dummy [" + dummyName + "] to identity [" + forLog(identityName) + "]");
 
             if (dummyName != null) {
                 // The re-point above is already committed - the account IS correlated.
@@ -919,7 +983,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             // M1: log the real cause server-side; return a generic message so raw
             // exception text (Hibernate/JDBC internals, object names) never reaches
             // the client.
-            log.error("OrphanCorrelatorResource: correlateOne() error for [" + nativeIdentity
+            log.error("OrphanCorrelatorResource: correlateOne() error for [" + forLog(nativeIdentity)
                       + "]. Error: " + ex.getMessage(), ex);
             r.put("status", "error");
             r.put("error", "Correlation failed due to an internal error. Check server logs for details.");
@@ -958,6 +1022,97 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         return true;
     }
 
+    /**
+     * Who will actually own the approval work item, and whether that is a real
+     * line manager or an escalation fallback.
+     */
+    private static class ApprovalOwner {
+        String name;      // Identity/workgroup name the work item lands on
+        String display;   // human-readable, shown in the UI banner
+        String kind;      // "manager" | "workgroup" | "spadmin"
+        String warning;   // non-null when kind != "manager"
+    }
+
+    /**
+     * Mirror of the owner script in Workflow-OrphanCorrelationApproval's
+     * "Manager Approval" step, so the REST preview and the UI banner state the
+     * SAME owner the workflow will actually pick.
+     *
+     * Order (identical to the workflow): walk up to 2 manager levels, skipping
+     * any manager who is inactive or who is the requester (no self-approval);
+     * then the configured fallback approver workgroup; then spadmin if that
+     * workgroup does not exist (fail closed).
+     *
+     * Keep this in step with the workflow script if either side changes.
+     */
+    private ApprovalOwner resolveApprovalOwner(SailPointContext ctx, Identity matched,
+                                               String requester) {
+        ApprovalOwner o = new ApprovalOwner();
+
+        try {
+            Identity mgr = (matched != null) ? matched.getManager() : null;
+            int level = 0;
+            while (mgr != null && level < 2) {
+                level++;
+                String mn = mgr.getName();
+                if (mgr.isInactive()) { mgr = mgr.getManager(); continue; }
+                if (mn != null && mn.equals(requester)) { mgr = mgr.getManager(); continue; }
+                o.name    = mn;
+                o.display = !Util.isNullOrEmpty(mgr.getDisplayName()) ? mgr.getDisplayName() : mn;
+                o.kind    = "manager";
+                return o;
+            }
+        } catch (Exception ex) {
+            log.warn("OrphanCorrelatorResource: manager resolution failed for ["
+                    + ((matched != null) ? matched.getName() : "?") + "]; using fallback. "
+                    + ex.getMessage());
+        }
+
+        // No usable manager - the workflow routes to the fallback approver workgroup.
+        boolean groupExists = false;
+        try {
+            groupExists = (ctx.getObjectByName(Identity.class, FALLBACK_APPROVER_GROUP) != null);
+        } catch (Exception ignore) { /* treat as missing */ }
+
+        if (groupExists) {
+            o.name    = FALLBACK_APPROVER_GROUP;
+            o.display = FALLBACK_APPROVER_GROUP + " (approver workgroup)";
+            o.kind    = "workgroup";
+            o.warning = "The matched identity has no active line manager who can approve this"
+                      + " request, so it was routed to the " + FALLBACK_APPROVER_GROUP
+                      + " workgroup. If that workgroup has no members, the approval will sit"
+                      + " unactioned - add members under Setup > Groups > Workgroups.";
+        } else {
+            o.name    = "spadmin";
+            o.display = "spadmin (system administrator)";
+            o.kind    = "spadmin";
+            o.warning = "The matched identity has no active line manager AND the "
+                      + FALLBACK_APPROVER_GROUP + " workgroup does not exist, so the approval"
+                      + " failed closed to spadmin. Import Workgroup-ServiceAccountApprovers.xml"
+                      + " and add members so approvals reach the right reviewers.";
+            log.warn("OrphanCorrelatorResource: fallback approver workgroup ["
+                    + FALLBACK_APPROVER_GROUP + "] is missing - approvals without a resolvable"
+                    + " manager will fail closed to spadmin.");
+        }
+        return o;
+    }
+
+    /**
+     * Strip CR/LF (and other control characters) from a value before it is
+     * written to the log.
+     *
+     * SECURITY (SailPoint review): these values arrive straight off an HTTP
+     * request body. Logging them verbatim lets a caller inject newlines and
+     * forge additional log lines (log-injection / log-forging). Truncated too,
+     * so an oversized field cannot flood sailpoint.log.
+     */
+    private String forLog(String s) {
+        if (s == null) { return "null"; }
+        String clean = s.replaceAll("[\\p{Cntrl}]", "_");
+        if (clean.length() > 128) { clean = clean.substring(0, 128) + "...(truncated)"; }
+        return clean;
+    }
+
     /** Resolve the acting admin user for audit/launcher purposes. */
     private String resolveAdminUser(SailPointContext ctx) {
         String adminUser;
@@ -982,6 +1137,13 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     @RequiredRight("CorrelateOrphanAccount")
     public Response requestApproval(Map<String, String> body) {
 
+        if (body == null) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity("{\"error\":\"Request body is required\"}")
+                    .type(MediaType.APPLICATION_JSON)
+                    .build();
+        }
+
         String nativeIdentity = body.get("nativeIdentity");
         String appName        = body.get("applicationName");
         String identityName   = body.get("identityName");
@@ -990,17 +1152,19 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         String matchDetail    = body.get("matchDetail");
         String approvalTarget = body.get("approvalTarget");
 
-        log.info("OrphanCorrelatorResource: requestApproval() called for nativeIdentity=["
-                 + nativeIdentity + "] identityName=[" + identityName
-                 + "] approvalTarget=[" + approvalTarget + "]");
-
+        // SECURITY (SailPoint review): validate before logging - see correlate().
         if (Util.isNullOrEmpty(nativeIdentity) || Util.isNullOrEmpty(appName)
                 || Util.isNullOrEmpty(identityName)) {
+            log.warn("OrphanCorrelatorResource: requestApproval() rejected - missing required fields.");
             return Response.status(Response.Status.BAD_REQUEST)
                     .entity("{\"error\":\"nativeIdentity, applicationName and identityName are required\"}")
                     .type(MediaType.APPLICATION_JSON)
                     .build();
         }
+
+        log.info("OrphanCorrelatorResource: requestApproval() called for nativeIdentity=["
+                 + forLog(nativeIdentity) + "] identityName=[" + forLog(identityName)
+                 + "] approvalTarget=[" + forLog(approvalTarget) + "]");
 
         try {
             SailPointContext ctx = getContext();
@@ -1055,6 +1219,15 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             int ok = 0, failed = 0;
             List<Map<String, Object>> results = new ArrayList<Map<String, Object>>();
             for (Map<String, String> it : items) {
+                // A null/malformed element must not abort the rest of the batch.
+                if (it == null) {
+                    Map<String, Object> r = new HashMap<String, Object>();
+                    r.put("status", "error");
+                    r.put("error", "Bulk item was null or malformed.");
+                    results.add(r);
+                    failed++;
+                    continue;
+                }
                 Map<String, Object> r = requestApprovalOne(ctx,
                         it.get("nativeIdentity"), it.get("applicationName"),
                         it.get("identityName"), it.get("strategy"),
@@ -1111,9 +1284,9 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             // requester would be approving their own request.
             if (("identity".equals(approvalTarget) || "both".equals(approvalTarget))
                     && identityName.equals(adminUser)) {
-                log.warn("OrphanCorrelatorResource: self-approval blocked - requester [" + adminUser
+                log.warn("OrphanCorrelatorResource: self-approval blocked - requester [" + forLog(adminUser)
                          + "] attempted to send an ownership confirmation to their own identity ["
-                         + identityName + "].");
+                         + forLog(identityName) + "].");
                 r.put("status", "error");
                 r.put("error", "You cannot send an ownership confirmation to your own identity. "
                         + "Choose 'Manager only' or have another administrator submit the request.");
@@ -1129,12 +1302,20 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 r.put("error", "Target identity [" + identityName + "] is not correlated.");
                 return r;
             }
-            Identity manager = matchedId.getManager();
-            // No manager => the workflow routes the approval to the requester; keep
-            // this UI message consistent (don't claim it went to a hardcoded admin).
-            String managerName    = (manager != null) ? manager.getName()        : adminUser;
-            String managerDisplay = (manager != null) ? manager.getDisplayName()
-                                    : (adminUser + " (requester — matched identity has no manager)");
+            // SECURITY (SailPoint review, "must change"): the previous code claimed
+            // the REQUESTER would own the work item when the matched identity has no
+            // manager. That was never true - Workflow-OrphanCorrelationApproval routes
+            // an unresolvable manager to the ServiceAccount-Approvers workgroup, and
+            // fails closed to spadmin if that workgroup is missing. The UI banner
+            // repeated the false owner, so an admin was told the item was theirs when
+            // it had actually gone to a workgroup they may not even belong to.
+            //
+            // resolveApprovalOwner() mirrors the workflow's owner script exactly
+            // (2-level manager walk, skip inactive, skip the requester, then fallback
+            // workgroup, then spadmin) so what the screen says matches what happens.
+            ApprovalOwner owner = resolveApprovalOwner(ctx, matchedId, adminUser);
+            String managerName    = owner.name;
+            String managerDisplay = owner.display;
             String matchedDisplay = matchedId.getDisplayName();
 
             // C1: re-derive the score SERVER-SIDE here too, so the value that flows
@@ -1146,16 +1327,67 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             String    serverScore   = (verified != null) ? String.valueOf(verified.score)
                                        : (scoreStr != null ? scoreStr : "");
             String    serverReasons = (verified != null) ? joinCsv(verified.reasons) : null;
+            // BUG FIX: serverReasons was computed above but never used - orcMatchDetail
+            // was built from the raw client-supplied `matchDetail` text instead, so the
+            // approval email's "Why" explanation could describe a completely different
+            // score than the "Score" value next to it (both should come from `verified`,
+            // the same re-derived ScoreCard - lab-observed: Score 15/100 next to a Why
+            // that read "Best score 58/100 ..."). Build the explanation from the SAME
+            // verified score/reasons used for orcScore; fall back to the client-asserted
+            // text only when server verification itself failed (verified == null).
+            String verifiedMatchDetail = (verified != null)
+                    ? ((serverReasons != null && serverReasons.length() > 0)
+                        ? ("Best score " + verified.score + "/100: " + serverReasons)
+                        : ("Best score " + verified.score + "/100."))
+                    : matchDetail;
             if (orphanLink != null) { try { ctx.decache(orphanLink); } catch (Exception ignore) {} }
-            ctx.decache(matchedId);
+            try { ctx.decache(matchedId); } catch (Exception ignore) {}
 
             // Duplicate guard: skip if an open approval already exists.
+            //
+            // SECURITY (SailPoint review): '%' and '_' are LIKE wildcards, and
+            // Filter.MatchMode only appends the trailing wildcard - per the IIQ
+            // javadoc, MatchMode.toMatchString(value, wildcard) does NOT escape
+            // wildcards already inside the value. So the old pattern, built from the
+            // raw account name, made "svc_backup" also match "svcXbackup" and a name
+            // containing '%' match almost everything - a false "approval already
+            // pending" that blocked a legitimate request.
+            //
+            // We deliberately do NOT solve this by backslash-escaping the name: the
+            // escape character honoured by a bare LIKE is not portable across the
+            // databases IIQ supports, and on one that does not treat '\' as an escape
+            // the pattern would match literally, return ZERO rows, and silently MISS
+            // a real duplicate - a worse failure than the false positive.
+            //
+            // Instead the account name is kept out of the pattern entirely. The LIKE
+            // uses only the constant CASE_PREFIX (no wildcard characters in it) to
+            // narrow to orphan-correlation cases, and the exact per-account match is
+            // done in Java below. Same approach scan() already uses.
+            String casePrefixForAccount = CASE_PREFIX + nativeIdentity + " -> ";
             QueryOptions existQo = new QueryOptions();
-            existQo.addFilter(Filter.like("name", CASE_PREFIX + nativeIdentity, Filter.MatchMode.START));
-            if (ctx.countObjects(WorkflowCase.class, existQo) > 0) {
+            existQo.addFilter(Filter.like("name", CASE_PREFIX, Filter.MatchMode.START));
+
+            boolean duplicatePending = false;
+            Iterator<Object[]> caseIter = ctx.search(WorkflowCase.class, existQo,
+                    Arrays.asList("name"));
+            try {
+                while (caseIter != null && caseIter.hasNext()) {
+                    Object[] row = caseIter.next();
+                    String caseName = (row != null && row.length > 0 && row[0] != null)
+                                      ? row[0].toString() : null;
+                    if (caseName != null && caseName.startsWith(casePrefixForAccount)) {
+                        duplicatePending = true;
+                        break;
+                    }
+                }
+            } finally {
+                Util.flushIterator(caseIter);
+            }
+
+            if (duplicatePending) {
                 r.put("status", "conflict");
                 r.put("error", "An approval is already pending for account [" + nativeIdentity
-                        + "]. Check the manager's Approvals inbox.");
+                        + "]. Check the approver's Approvals inbox.");
                 return r;
             }
 
@@ -1171,7 +1403,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             launchArgs.put("orcIdentityDisplay",  matchedDisplay);
             launchArgs.put("orcStrategy",         strategy);
             launchArgs.put("orcScore",            serverScore);
-            launchArgs.put("orcMatchDetail",      matchDetail != null ? matchDetail : "");
+            launchArgs.put("orcMatchDetail",      verifiedMatchDetail != null ? verifiedMatchDetail : "");
             launchArgs.put("orcRequestedBy",      adminUser);
             String safeTarget = "manager";
             if ("identity".equals(approvalTarget) || "both".equals(approvalTarget)) {
@@ -1203,17 +1435,26 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             auditEvent(ctx, "OrphanApprovalRequested", nativeIdentity, appName,
                     identityName, serverScore, adminUser, reqNotes);
 
-            log.info("OrphanCorrelatorResource: approval launched for [" + nativeIdentity
-                     + "]. Manager=[" + managerName + "] TaskResult=[" + taskResultId + "]");
+            log.info("OrphanCorrelatorResource: approval launched for [" + forLog(nativeIdentity)
+                     + "]. Owner=[" + managerName + "] ownerKind=[" + owner.kind
+                     + "] TaskResult=[" + taskResultId + "]");
             r.put("status",        "approval_requested");
             r.put("approvalTarget", safeTarget);
             r.put("managerName",   managerName);
             r.put("managerDisplay", managerDisplay);
+            // Lets the UI warn honestly when the approval did NOT reach a line
+            // manager. "workgroup" = fallback approver group; "spadmin" = the
+            // workgroup was missing and the workflow failed closed to the system
+            // administrator, which an operator must be told about explicitly.
+            r.put("approvalOwnerKind", owner.kind);
+            if (!"manager".equals(owner.kind)) {
+                r.put("approvalOwnerWarning", owner.warning);
+            }
             r.put("taskResultId",  taskResultId);
             return r;
         } catch (Exception ex) {
             // M1: generic client message; full detail to the server log only.
-            log.error("OrphanCorrelatorResource: requestApprovalOne() error for [" + nativeIdentity
+            log.error("OrphanCorrelatorResource: requestApprovalOne() error for [" + forLog(nativeIdentity)
                       + "]. " + ex.getMessage(), ex);
             r.put("status", "error");
             r.put("error", "Approval request failed due to an internal error. Check server logs for details.");
@@ -1244,116 +1485,18 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     //                    -> score capped at 79/LOW); ambiguity flagged when the
     //                    winner clears the match threshold but the runner-up is
     //                    within `gap`.
+    //
+    // This algorithm is implemented inline in scan() (bulk, all-candidates path)
+    // and in recomputeScore() below (single-identity re-verification path). There
+    // is no third, general-purpose entry point - a previous single-orphan helper
+    // (runFuzzyMatch()) duplicated this same logic but was never called from
+    // anywhere in the codebase and has been removed to avoid the two
+    // implementations silently drifting apart.
     // =========================================================================
-    private MatchResult runFuzzyMatch(SailPointContext ctx, Link orphan, String appName)
-            throws GeneralException {
-
-        MatchResult result = new MatchResult();
-        String nativeId = orphan.getNativeIdentity();
-        String dn = firstNonEmpty(attr(orphan, "distinguishedName"), nativeId);
-        String dummy = (orphan.getIdentity() != null) ? orphan.getIdentity().getName() : null;
-
-        // ---- account logical profile (configurable attribute candidates) ----
-        String acctEmail   = firstAccountValue(orphan, setting(SETTING_EMAIL_ATTRS,   DEF_EMAIL_ATTRS));
-        String acctUpn     = firstAccountValue(orphan, setting(SETTING_UPN_ATTRS,     DEF_UPN_ATTRS));
-        String acctLogin   = firstAccountValue(orphan, setting(SETTING_LOGIN_ATTRS,   DEF_LOGIN_ATTRS));
-        if (Util.isNullOrEmpty(acctLogin)) { acctLogin = cnFromDn(dn); } // AD DN fallback
-        String acctFirst   = firstAccountValue(orphan, setting(SETTING_FIRST_ATTRS,   DEF_FIRST_ATTRS));
-        String acctLast    = firstAccountValue(orphan, setting(SETTING_LAST_ATTRS,    DEF_LAST_ATTRS));
-        String acctDisplay = firstAccountValue(orphan, setting(SETTING_DISPLAY_ATTRS, DEF_DISPLAY_ATTRS));
-        String acctEmpId   = firstAccountValue(orphan, setting(SETTING_EMPID_ATTRS,   DEF_EMPID_ATTRS));
-        String acctDept    = firstAccountValue(orphan, setting(SETTING_DEPT_ATTRS,    DEF_DEPT_ATTRS));
-        String acctCompany = firstAccountValue(orphan, setting(SETTING_COMPANY_ATTRS, DEF_COMPANY_ATTRS));
-        String acctManager = firstAccountValue(orphan, setting(SETTING_MANAGER_ATTRS, DEF_MANAGER_ATTRS));
-
-        result.setNativeIdentity(nativeId);
-        result.setApplicationName(appName);
-        result.setDisplayName(firstNonEmpty(acctDisplay, acctLogin, nativeId));
-        result.setDistinguishedName(dn);
-        result.setDummyIdentityName(dummy);
-
-        String svcKey = firstNonEmpty(acctLogin, nativeId);
-        boolean isService = looksLikeServiceAccount(svcKey);
-        boolean isAdmin   = looksLikeAdminAccount(svcKey);
-        boolean isTest    = looksLikeTestAccount(svcKey);
-        result.setTestAccount(isTest);
-
-        // ---- identity-side extended attribute NAMES (optional, per decision) ----
-        String idEmpAttr  = trimToNull(getSettingString(SETTING_ID_EMPID_ATTR));
-        String idDeptAttr = trimToNull(getSettingString(SETTING_ID_DEPT_ATTR));
-        String idCompAttr = trimToNull(getSettingString(SETTING_ID_COMPANY_ATTR));
-
-        // ---- candidate retrieval (bounded, indexable queries; excludes dummy) ----
-        int candLimit = settingInt(SETTING_CAND_LIMIT, 25);
-        Map<String, Identity> cands = new LinkedHashMap<String, Identity>();
-        collectCandidates(ctx, cands, dummy, candLimit, acctEmail, acctUpn, acctLogin,
-                acctFirst, acctLast, acctDisplay, acctEmpId, idEmpAttr);
-
-        if (cands.isEmpty()) {
-            result.setStrategy(isService ? MatchResult.STRATEGY_SERVICE : MatchResult.STRATEGY_SCORED);
-            result.setScore(0);
-            result.setMatchDetail("No candidate identity found for this account.");
-            if (isService) { result.addWarning("Account name matches a service-account pattern."); }
-            if (isAdmin)   { result.addWarning("Account name matches a privileged-account pattern."); }
-            if (isTest)    { result.addWarning("Account name matches a test-account pattern."); }
-            return result;
-        }
-
-        // ---- score every candidate ----
-        int matchThreshold = settingInt(SETTING_MATCH_THRESHOLD, 70);
-        int gap            = settingInt(SETTING_GAP, 8);
-
-        List<ScoreCard> cards = new ArrayList<ScoreCard>();
-        for (Identity id : cands.values()) {
-            cards.add(scoreCandidate(id, acctEmail, acctUpn, acctLogin, acctDisplay,
-                    acctFirst, acctLast, acctEmpId, acctDept, acctCompany, acctManager,
-                    idEmpAttr, idDeptAttr, idCompAttr, isService, isAdmin, isTest));
-        }
-        Collections.sort(cards, new Comparator<ScoreCard>() {
-            public int compare(ScoreCard a, ScoreCard b) {
-                if (b.score != a.score) { return b.score - a.score; }
-                return ("" + a.name).compareTo("" + b.name); // deterministic tie-break
-            }
-        });
-
-        ScoreCard best = cards.get(0);
-        int secondScore = (cards.size() > 1) ? cards.get(1).score : 0;
-
-        result.setScore(best.score);
-        result.setSecondScore(secondScore);
-        result.setStrategy(MatchResult.STRATEGY_SCORED);
-        result.setMatchedIdentityId(best.id);
-        result.setMatchedIdentityName(best.name);
-        result.setMatchedIdentityDisplayName(best.displayName);
-        result.setMatchedIdentityEmail(best.email);
-        result.setReasons(best.reasons);
-        result.setMatchedIdentityInactive(best.inactive);
-        result.setMatchDetail(best.reasons.isEmpty()
-                ? ("Best score " + best.score + "/100.")
-                : ("Best score " + best.score + "/100: " + joinCsv(best.reasons)));
-
-        if (best.inactive) {
-            result.addWarning("Matched identity is inactive - likely a leaver's account.");
-        }
-        if (best.cappedByFloor) {
-            result.addWarning("Thin evidence - only weak or sparse signals available; score capped.");
-        }
-        if (isService) { result.addWarning("Account matches a service-account pattern (penalty applied)."); }
-        if (isAdmin)   { result.addWarning("Account matches a privileged-account pattern (penalty applied)."); }
-        if (isTest)    { result.addWarning("Account matches a test-account pattern (penalty applied)."); }
-
-        // ---- ambiguity: only meaningful when the winner clears the bar ----
-        if (cards.size() > 1 && best.score >= matchThreshold && (best.score - secondScore) < gap) {
-            result.setAmbiguous(true);
-            result.addWarning("Ambiguous: runner-up scored " + secondScore
-                    + " (within " + gap + " of the best). Manual review recommended.");
-        }
-        return result;
-    }
 
     /**
      * Re-derive the match score for ONE specific identity against an orphan link,
-     * server-side, mirroring the profile-building and scoring of runFuzzyMatch().
+     * server-side, mirroring the profile-building and scoring used by scan().
      * Used at correlate time so the audit record reflects the engine's own score
      * rather than a value asserted by the client (council finding C1). Returns
      * null only if scoring throws - the caller then falls back to the asserted

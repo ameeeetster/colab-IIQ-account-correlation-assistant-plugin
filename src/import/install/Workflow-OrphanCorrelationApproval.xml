@@ -76,7 +76,24 @@
 
   <!-- Resolved during execution -->
   <Variable name="managerName">
-    <Description>Name of the line manager who will own the manager work item.</Description>
+    <Description>
+      DIAGNOSTIC ONLY - logged in Validate Inputs for early visibility into the
+      immediate (non-escalated) manager, but not read anywhere downstream and
+      NOT what actually determines the approval owner. The Manager Approval
+      step's own owner="script:..." independently re-derives the owner with a
+      fuller algorithm (2-level escalation, skips inactive managers) that this
+      variable's single-level lookup does not perform. Do not treat this as
+      authoritative - see the note on the Manager Approval Approval element.
+    </Description>
+  </Variable>
+  <Variable initializer="false" name="orcIdentityResolved">
+    <Description>
+      Set TRUE in Validate Inputs only when orcIdentityName resolves to a real
+      Identity. Gates the transition to Identity Confirmation, whose owner
+      script (owner="script:return orcIdentityName;") has no null-guard of its
+      own - an unresolvable identity there would silently auto-approve with no
+      work item, the same failure mode already fixed on the manager path.
+    </Description>
   </Variable>
   <Variable name="orcAccountSummary">
     <Description>Human-readable summary of the orphan account.</Description>
@@ -143,6 +160,8 @@
         // "A different object with the same identifier value was already
         // associated with the session".
 
+        orcIdentityResolved = Boolean.FALSE;
+
         if (orcIdentityName == null || orcIdentityName.length() == 0) {
             log.error("OrphanCorrelationApproval: orcIdentityName is null. Routing approval to fallback ["
                      + fallbackApprover + "].");
@@ -157,6 +176,7 @@
             managerName = fallbackApprover;
             return;
         }
+        orcIdentityResolved = Boolean.TRUE;
 
         Identity manager = matched.getManager();
         if (manager == null) {
@@ -193,11 +213,14 @@
         }
       ]]></Source>
     </Script>
-    <!-- Route based on approvalTarget -->
+    <!-- Route based on approvalTarget. Identity Confirmation is skipped in
+         favour of Manager Approval (never silently skipped outright) when
+         orcIdentityName failed to resolve - see orcIdentityResolved above. -->
     <Transition to="Identity Confirmation">
       <Script>
         <Source><![CDATA[
-          return "identity".equals(orcApprovalTarget) || "both".equals(orcApprovalTarget);
+          return Boolean.TRUE.equals(orcIdentityResolved)
+                 && ("identity".equals(orcApprovalTarget) || "both".equals(orcApprovalTarget));
         ]]></Source>
       </Script>
     </Transition>
@@ -215,7 +238,7 @@
     <Approval mode="serial"
               return="identityConfirmed"
               owner="script:return orcIdentityName;"
-              send="orcNativeIdentity,orcApplicationName,orcIdentityName,orcIdentityDisplay,orcStrategy,orcScore,orcMatchDetail,orcAccountSummary">
+              send="orcNativeIdentity,orcApplicationName,orcIdentityName,orcIdentityDisplay,orcStrategy,orcScore,orcMatchDetail,orcAccountSummary,orcIdentityComments">
       <Arg name="workItemType" value="Approval"/>
       <Arg name="workItemDescription">
         <Script>
@@ -245,18 +268,55 @@
           <Field name="orcScore"       displayName="Confidence score (out of 100)"/>
           <Field name="orcMatchDetail" displayName="Why we think this is yours"/>
         </Section>
+        <!-- No type="datatable" here - the Forms guide is explicit that a
+             datatable section's fields are always read-only, which is why
+             this box did not exist before: every field in this Form lived in
+             a datatable section. An untyped section renders editable fields. -->
+        <Section name="orcIdConfirmCommentSection" label="Your Comment (optional)">
+          <Field name="orcIdentityComments" displayName="Comment" displayType="textarea"/>
+        </Section>
         <Button action="next"   label="Yes - this is my account"/>
         <Button action="back"   label="No - this is not mine"/>
         <Button action="cancel" label="Back"/>
       </Form>
 
+      <!-- CORRECTED (final review): the Field above only started reaching
+           orcIdentityComments once this variable was added to the Approval's
+           send="..." attribute (see above) - lab-verified by an empty audit
+           trail before that change and a populated one after. The exact
+           IIQ mechanism behind why send= governs this for a Form-based
+           Approval was not independently confirmed against the docs, so
+           treat "add the variable to send=" as the confirmed, working fix
+           rather than a fully explained one. item.getCompletionComments() is
+           NOT populated by a custom-Form Approval (lab-verified: an approver
+           saw no comment prompt before this Field was added) - this check is
+           kept only as a harmless fallback in case this step is ever
+           reverted to a standard (non-Form) Approval, where
+           getCompletionComments() would become the real source again. -->
       <AfterScript>
         <Source><![CDATA[
           try {
-              if (item != null && item.getCompletionComments() != null) {
-                  orcIdentityComments = item.getCompletionComments();
+              // item.getAttributes() is the submitted Form field data itself
+              // (WorkItem.getAttributes() javadoc) - read from there directly
+              // as the primary source, then also call wfcontext.setVariable()
+              // (a documented, legitimate API) as cheap extra insurance. This
+              // is belt-and-suspenders, not proof that ambient assignment
+              // alone would have failed - that was not isolated as the cause
+              // of anything (see the note on correlationSuccess in the
+              // Correlate Account step for the full explanation).
+              Object submitted = (item != null && item.getAttributes() != null)
+                                  ? item.getAttributes().get("orcIdentityComments") : null;
+              if (submitted == null && item != null && item.getCompletionComments() != null) {
+                  submitted = item.getCompletionComments();
               }
-          } catch (Throwable t) { /* best-effort */ }
+              if (submitted != null && submitted.toString().length() > 0) {
+                  orcIdentityComments = submitted.toString();
+                  wfcontext.setVariable("orcIdentityComments", orcIdentityComments);
+              }
+          } catch (Throwable t) {
+              org.apache.log4j.Logger.getLogger("com.orphancorrelator.workflow.OrphanCorrelationApproval")
+                .warn("OrphanCorrelationApproval: identity comment capture failed. " + t.getMessage());
+          }
         ]]></Source>
       </AfterScript>
     </Approval>
@@ -291,13 +351,19 @@
          controlled SailPoint sources before adding it. -->
     <!-- Owner MUST stay in the owner="script:..." attribute form: an Arg-based
          owner silently auto-approves with no work item (lab-verified).
-         managerName is the single source of truth, resolved (with fallback and
-         no-self-approve handling) in the Validate Inputs step. The script only
-         re-verifies resolvability and fails closed to spadmin. -->
+         CORRECTED (final review, was previously wrong): this script is the
+         SOLE authority for who owns this work item - it independently
+         re-derives the manager from orcIdentityName with its own 2-level
+         escalation and inactive-manager skip. It does NOT read managerName
+         (that Validate Inputs variable is diagnostic-only, see its
+         Description) or any other variable computed earlier. If this
+         script's own resolution logic ever needs to change, change it here -
+         editing Validate Inputs' managerName computation has no effect on
+         who actually owns the work item. -->
     <Approval mode="serial"
               return="approved"
               owner="script:import sailpoint.object.Identity; org.apache.log4j.Logger olog=org.apache.log4j.Logger.getLogger(&quot;com.orphancorrelator.workflow.OrphanCorrelationApproval&quot;); String o=null; if(orcIdentityName!=null){ Identity m=context.getObjectByName(Identity.class,orcIdentityName); Identity mgr=(m!=null)?m.getManager():null; int level=0; while(mgr!=null &amp;&amp; level&lt;2){ level++; String mn=mgr.getName(); if(mgr.isInactive()){ olog.warn(&quot;OrphanCorrelationApproval: manager [&quot;+mn+&quot;] (level &quot;+level+&quot;) is inactive - escalating to their manager.&quot;); mgr=mgr.getManager(); continue; } if(mn!=null &amp;&amp; mn.equals(orcRequestedBy)){ olog.warn(&quot;OrphanCorrelationApproval: manager [&quot;+mn+&quot;] (level &quot;+level+&quot;) is the requester - skipping to prevent self-approval.&quot;); mgr=mgr.getManager(); continue; } o=mn; break; } } if(o==null){ olog.warn(&quot;OrphanCorrelationApproval: no active non-requester manager found within 2 levels for [&quot;+orcIdentityName+&quot;] - routing to fallback [&quot;+orcFallbackApproverGroup+&quot;].&quot;); o=orcFallbackApproverGroup; } if(o==null || context.getObjectByName(Identity.class,o)==null){ olog.error(&quot;OrphanCorrelationApproval: approval owner [&quot;+o+&quot;] does not resolve - failing closed to spadmin.&quot;); o=&quot;spadmin&quot;; } return o;"
-              send="orcNativeIdentity,orcApplicationName,orcIdentityName,orcIdentityDisplay,orcStrategy,orcScore,orcMatchDetail,orcAccountSummary,orcIdentityComments">
+              send="orcNativeIdentity,orcApplicationName,orcIdentityName,orcIdentityDisplay,orcStrategy,orcScore,orcMatchDetail,orcAccountSummary,orcIdentityComments,orcDecisionComments">
       <Arg name="workItemType" value="Approval"/>
       <Arg name="workItemDescription">
         <Script>
@@ -352,18 +418,42 @@
         <Section name="orcIdentityConfSection" label="Identity Confirmation" type="datatable">
           <Field name="orcIdentityComments" displayName="Identity's comment"/>
         </Section>
+        <!-- No type="datatable" here - see the matching note on the Identity
+             Confirmation step's Form. This is the manager's OWN comment,
+             distinct from orcIdentityComments (the identity's earlier
+             comment, shown read-only above for context). -->
+        <Section name="orcDecisionCommentSection" label="Your Comment (optional)">
+          <Field name="orcDecisionComments" displayName="Comment" displayType="textarea"/>
+        </Section>
         <Button action="next"   label="Approve - link account"/>
         <Button action="back"   label="Reject - leave uncorrelated"/>
         <Button action="cancel" label="Back"/>
       </Form>
 
+      <!-- See the matching (corrected) note on the Identity Confirmation
+           step: orcDecisionComments only started reaching the Form once it
+           was added to this Approval's send="..." attribute above.
+           item.getCompletionComments() is not populated by a custom-Form
+           Approval - kept only as a harmless fallback. -->
       <AfterScript>
         <Source><![CDATA[
           try {
-              if (item != null && item.getCompletionComments() != null) {
-                  orcDecisionComments = item.getCompletionComments();
+              // See the matching note on the Identity Confirmation step's
+              // AfterScript for what's actually confirmed here vs. belt-
+              // and-suspenders.
+              Object submitted = (item != null && item.getAttributes() != null)
+                                  ? item.getAttributes().get("orcDecisionComments") : null;
+              if (submitted == null && item != null && item.getCompletionComments() != null) {
+                  submitted = item.getCompletionComments();
               }
-          } catch (Throwable t) { /* comment capture is best-effort */ }
+              if (submitted != null && submitted.toString().length() > 0) {
+                  orcDecisionComments = submitted.toString();
+                  wfcontext.setVariable("orcDecisionComments", orcDecisionComments);
+              }
+          } catch (Throwable t) {
+              org.apache.log4j.Logger.getLogger("com.orphancorrelator.workflow.OrphanCorrelationApproval")
+                .warn("OrphanCorrelationApproval: decision comment capture failed. " + t.getMessage());
+          }
         ]]></Source>
       </AfterScript>
     </Approval>
@@ -391,7 +481,24 @@
 
         Logger log = Logger.getLogger("com.orphancorrelator.workflow.OrphanCorrelationApproval");
 
+        // CORRECTED (final review): this file previously claimed ambient
+        // assignment to a case variable is "not reliably durable" across a
+        // step boundary and that wfcontext.setVariable() was the fix. The
+        // full WorkflowContext javadoc for setVariable() actually reads "Set
+        // a workflow variable. This is not necessary but saves a few lines
+        // in scripts" - i.e. a convenience wrapper, not proof plain
+        // assignment is unsafe. The real, confirmed cause of the earlier
+        // symptom (correlationSuccess reading back null in Notify Admin) was
+        // an unrelated uncaught BeanShell scoping error later in this same
+        // step (see the `dummy` variable note below) that killed the step
+        // before it finished - both fixes landed in the same pass, so the
+        // wfcontext.setVariable() calls below were never actually isolated
+        // as the fix. They are kept anyway (harmless, and setVariable() is a
+        // legitimate documented API) but should not be read as load-bearing
+        // or copied elsewhere on the assumption that ambient assignment is
+        // broken - that claim was not verified.
         correlationSuccess = Boolean.FALSE;
+        wfcontext.setVariable("correlationSuccess", Boolean.FALSE);
 
         if (orcNativeIdentity == null || orcApplicationName == null || orcIdentityName == null) {
             log.error("OrphanCorrelationApproval: missing required variables for correlation.");
@@ -437,13 +544,21 @@
 
             String dummyName = (orphanLink.getIdentity() != null)
                     ? orphanLink.getIdentity().getName() : null;
+            // Declared here (not inside the nested if-block below) so it is still
+            // in scope in the catch block further down - a BeanShell scoping bug
+            // in an earlier fix left it undefined there and crashed the whole
+            // step uncaught ("Undefined argument: dummy"), lab-verified.
+            Identity dummy = null;
 
             orphanLink.setIdentity(matchedIdentity);
             context.saveObject(orphanLink);
             context.saveObject(matchedIdentity);
             context.commitTransaction();
 
+            // See the note above this step's first correlationSuccess assignment -
+            // the setVariable() call is kept but is not confirmed load-bearing.
             correlationSuccess = Boolean.TRUE;
+            wfcontext.setVariable("correlationSuccess", Boolean.TRUE);
 
             String approvedBy = "both".equals(orcApprovalTarget) ? "identity + manager"
                               : ("identity".equals(orcApprovalTarget) ? "identity" : "manager");
@@ -452,7 +567,7 @@
 
             try {
                 if (dummyName != null) {
-                    Identity dummy = context.getObjectByName(Identity.class, dummyName);
+                    dummy = context.getObjectByName(Identity.class, dummyName);
                     boolean deleted = false;
                     if (dummy != null && Boolean.FALSE.equals(dummy.isCorrelated())) {
                         QueryOptions remQo = new QueryOptions();
@@ -487,6 +602,21 @@
                     if (dummy != null && !deleted) { try { context.decache(dummy); } catch (Exception ignore) {} }
                 }
             } catch (Exception delEx) {
+                // The correlation itself already committed above - this only cleans up
+                // the now-empty dummy, so failure here must NOT be treated as an overall
+                // failure. context.removeObject()/commitTransaction() failing here (e.g.
+                // ConstraintViolationException from a foreign-key reference) previously
+                // went uncaught entirely, because this catch block referenced `dummy`
+                // before it was declared at the correct scope - a plain BeanShell
+                // "Undefined argument" error that killed the whole step with no further
+                // logging (confirmed via reproduction). That scoping bug is the fix that
+                // matters here. Standard hygiene after a failed commit - roll back and
+                // decache the object that failed to delete - is kept below regardless,
+                // but its effect on case-variable persistence specifically was not
+                // isolated as a confirmed cause of anything (see the note above
+                // correlationSuccess's first assignment in this step).
+                try { context.rollbackTransaction(); } catch (Exception rbEx) { /* best-effort */ }
+                try { if (dummy != null) { context.decache(dummy); } } catch (Exception ignore) {}
                 log.warn("OrphanCorrelationApproval: dummy cleanup failed for [" + dummyName
                          + "] (correlation already succeeded). " + delEx.getMessage());
             }
@@ -525,7 +655,8 @@
 
         } catch (Exception ex) {
             log.error("OrphanCorrelationApproval: correlation failed for ["
-                      + orcNativeIdentity + "]. Error: " + ex.getMessage());
+                      + orcNativeIdentity + "]. correlationSuccess=[" + correlationSuccess
+                      + "] Error: " + ex.getMessage(), ex);
         } finally {
             if (orphanLink      != null) { try { context.decache(orphanLink);      } catch (Exception ignore) {} }
             if (matchedIdentity != null) { try { context.decache(matchedIdentity); } catch (Exception ignore) {} }
@@ -541,7 +672,11 @@
       <Source><![CDATA[
         import org.apache.log4j.Logger;
         Logger log = Logger.getLogger("com.orphancorrelator.workflow.OrphanCorrelationApproval");
+        // See the note on the Correlate Account step's first correlationSuccess
+        // assignment - the setVariable() call is kept but is not confirmed
+        // load-bearing.
         correlationSuccess = Boolean.FALSE;
+        wfcontext.setVariable("correlationSuccess", Boolean.FALSE);
 
         String rejectedBy = "manager";
         String comment = orcDecisionComments;

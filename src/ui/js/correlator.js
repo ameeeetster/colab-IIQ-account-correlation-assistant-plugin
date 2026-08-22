@@ -678,11 +678,24 @@
                     var row = $scope.results.find(function (result) { return result.nativeIdentity === payload.nativeIdentity; });
                     if (row) { row.approvalStatus = 'pending'; row.approvalManager = res.data.managerDisplay || res.data.managerName; }
                     var target = res.data.approvalTarget || $scope.approvalTarget || 'manager';
-                    var mgr = res.data.managerDisplay || res.data.managerName || 'the line manager';
+                    /* The server now reports who ACTUALLY owns the work item. When the
+                       matched identity has no usable manager the workflow escalates to
+                       the ServiceAccount-Approvers workgroup, or fails closed to
+                       spadmin - previously this banner wrongly named the requester. */
+                    var ownerKind = res.data.approvalOwnerKind || 'manager';
+                    var mgr = res.data.managerDisplay || res.data.managerName
+                              || (ownerKind === 'manager' ? 'the line manager' : 'the fallback approver');
                     var sentTo = (target === 'identity') ? (r.matchedIdentityDisplayName || r.matchedIdentityName)
                                : (target === 'both') ? (r.matchedIdentityDisplayName || r.matchedIdentityName) + ' and then ' + mgr
                                : mgr;
-                    $scope.approvalSent = { manager: sentTo, account: (r.displayName || r.nativeIdentity), target: target };
+                    $scope.approvalSent = {
+                        manager: sentTo,
+                        account: (r.displayName || r.nativeIdentity),
+                        target: target,
+                        ownerKind: ownerKind,
+                        /* Only shown for the paths where a manager work item is created. */
+                        ownerWarning: (target !== 'identity') ? res.data.approvalOwnerWarning : null
+                    };
                     $scope.approvalToast = { account: (r.displayName || r.nativeIdentity), manager: mgr };
                     $scope.requestingApproval = false;
                 })

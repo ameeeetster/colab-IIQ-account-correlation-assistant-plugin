@@ -565,6 +565,9 @@
           <p class="text-muted" style="margin-bottom:16px;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'manager'">
             A work item will be sent to the matched identity's line manager.
             The account will only be correlated after the manager approves.
+            If that identity has no active line manager, the request escalates to the
+            <code>ServiceAccount-Approvers</code> workgroup &#8212; or to <code>spadmin</code>
+            if that workgroup is not installed.
           </p>
           <p class="text-muted" style="margin-bottom:16px;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'identity'">
             A work item will be sent to the matched identity to confirm account ownership.
@@ -604,6 +607,17 @@
             <strong>{{ approvalSent.manager }}</strong> for <strong>{{ approvalSent.account }}</strong>.
             The account will be correlated only after all required approvals are completed. You'll get an email with the outcome.
           </div>
+          <!-- The matched identity had no usable line manager, so the workflow
+               escalated. Say so plainly: the operator needs to know the item did
+               NOT reach a manager, and that a memberless workgroup (or spadmin)
+               means nobody may be watching that inbox. -->
+          <div class="alert alert-warning" style="margin-top:10px;margin-bottom:0;"
+               ng-if="approvalSent &amp;&amp; approvalSent.ownerWarning">
+            <i class="fa fa-exclamation-triangle"></i>
+            <strong ng-if="approvalSent.ownerKind === 'spadmin'">Escalated to spadmin.</strong>
+            <strong ng-if="approvalSent.ownerKind === 'workgroup'">Escalated to the fallback approver workgroup.</strong>
+            {{ approvalSent.ownerWarning }}
+          </div>
           <div class="alert alert-danger" ng-if="approvalRequestError" style="margin-top:10px;">
             <i class="fa fa-times-circle"></i> {{ approvalRequestError }}
           </div>
@@ -623,11 +637,21 @@
   </div>
 
 </div>
-<!-- Bundle AngularJS (1.8.0, the version IIQ 8.5 ships). Some IIQ builds do NOT
-     load AngularJS on plugin pages, so the plugin provides its own copy and no
-     longer depends on the host. Must load BEFORE correlator.js. -->
+<!-- Bundle AngularJS v1.8.3 (MIT, (c) 2010-2020 Google LLC) - the final
+     open-source AngularJS release. Some IIQ builds do NOT load AngularJS on
+     plugin pages, so the plugin ships its own copy and does not depend on the
+     host. Must load BEFORE correlator.js.
+
+     Licence: MIT. Full text in THIRD-PARTY-NOTICES at the repository root.
+     Sourced from https://ajax.googleapis.com/ajax/libs/angularjs/1.8.3/angular.min.js
+
+     NOTE: earlier builds of this plugin shipped a file whose banner read
+     "AngularJS NES v1.9.10 / (c) 2023 HeroDevs, Inc." while the docs claimed
+     1.8.0. HeroDevs NES is a commercial post-EOL support build and is NOT
+     redistributable in a public release, so it was replaced with the stock MIT
+     build. Do not reintroduce an NES build here. -->
 <script type="text/javascript"
-  src="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/js/lib/angular.min.js?v=2_0_0">
+  src="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/js/lib/angular.min.js?v=2_0_1">
 </script>
 <script type="text/javascript"
   src="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/js/correlator.js?v=2_0_0">

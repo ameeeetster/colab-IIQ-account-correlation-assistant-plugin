@@ -2,6 +2,8 @@
 
 A SailPoint IdentityIQ plugin that helps administrators review uncorrelated (orphan) accounts per application, identify the closest matching identities using configurable matching logic, and either directly correlate the account or route it to the line manager for review and approval.
 
+Current version: **v2.0.2** - see [RELEASE_NOTES.md](RELEASE_NOTES.md) for what's in this release, and [CHANGELOG.md](CHANGELOG.md) for full version history.
+
 ## Problem it solves
 
 When IdentityIQ aggregates accounts from connected systems (Active Directory, ServiceNow, Azure AD, JDBC, LDAP, SCIM, etc.), most accounts are automatically correlated to the right identity. Some are not - the system cannot determine who they belong to. These **uncorrelated accounts** are a governance risk: they escape access reviews, nobody owns them, and auditors flag them.
@@ -28,21 +30,19 @@ This plugin turns that clean-up from a slow, manual, error-prone task into a gui
 - **Role-based access** - two rights control who can view (scan) and who can correlate/approve
 - **Environment-portable** - no hardcoded hosts, no custom DB tables, no external libraries; works on any IIQ 8.1+ deployment
 
-## Screenshots
-
-*(Add screenshots to `/docs/screenshots/` showing: landing page, scan results, correlation confirmation, manager approval email, audit search)*
-
 ## Installation
 
-1. Download `identityiq-account-correlation-assistant-plugin-2.0.0.zip` from the `/dist/` folder
+1. Download `identityiq-account-correlation-assistant-plugin-2.0.2.zip` from the [`dist/`](dist/) folder
 2. Log in to IdentityIQ as a System Administrator
 3. Navigate to **Gear icon > Plugins > New**
 4. Upload the zip file
 5. Assign the **OrphanCorrelatorAdmin** capability to operators who will use the tool
-6. Hard refresh the browser (Ctrl+F5)
-7. Click the correlation icon in the top navigation bar
+6. **Add at least one member to the `ServiceAccount-Approvers` workgroup** (created automatically on install). This is REQUIRED - it is the fallback approver when no manager can be resolved; an empty workgroup means those approvals sit unowned with no email notification.
+7. Hard refresh the browser (Ctrl+F5)
+8. Click the correlation icon in the top navigation bar
 
-For detailed installation steps, see [Deployment Guide](docs/01_Deployment_Guide.docx).
+For detailed installation steps, see the [Installation Guide](docs/installation.md).
+For tuning and settings, see the [Configuration Guide](docs/configuration.md).
 
 ## Configuration
 
@@ -109,18 +109,34 @@ Fuzzy similarity uses Jaro-Winkler, Levenshtein ratio, and token-set matching - 
 ## Repository structure
 
 ```
-/manifest.xml              Plugin manifest
-/lib/OrphanCorrelator.jar  Compiled plugin classes
-/src/                      Java source (REST resource, scoring engine, string matching)
-/import/install/           Bundled IIQ objects (workflow, email templates, rights/capability)
-/ui/                       AngularJS UI (page, controller, stylesheet, nav snippet)
-/ui/js/lib/angular.min.js  Bundled AngularJS 1.8.0 (self-contained - no host dependency)
-/dist/                     Installable plugin zip
-/docs/                     Deployment, Functional, and Technical guides (Word)
-/LICENSE                   MIT License
-/README.md                 This file
-/CHANGELOG.md              Version history
+/.github/                        GitHub CI workflows, CODEOWNERS, issue templates
+/assets/images/                  Documentation images and branding assets
+/dist/                           Installable plugin ZIP (committed per SailPoint colab convention)
+/docs/                           Installation and Configuration guides (Markdown), plus screenshots
+/src/manifest.xml                Plugin manifest
+/src/build.xml                   Ant build script
+/src/lib/OrphanCorrelator.jar    Compiled plugin JAR (committed per fork convention)
+/src/src/                        Java source (REST resource, scoring engine, string matching)
+/src/import/install/             Bundled IIQ objects (workflow, supporting rule, email templates, rights/capability, workgroup)
+/src/ui/                         AngularJS UI (page, controller, stylesheet, nav snippet)
+/src/ui/js/lib/angular.min.js    Bundled AngularJS 1.8.3, MIT (self-contained - no host dependency)
+/CHANGELOG.md                    Version history
+/LICENSE.txt                     MIT License
+/README.md                       This file
+/RELEASE_NOTES.md                Latest release notes
+/THIRD-PARTY-NOTICES             Licences for bundled third-party front-end libraries
 ```
+
+## Building from source
+
+To rebuild the plugin JAR and packaged zip:
+
+```
+cd src
+ant -DIIQ_HOME=/path/to/identityiq/webapp package
+```
+
+Requires Apache Ant 1.9.8+ and JDK 8 or later (compiled with `--release 8` for backward compatibility). See `src/build.xml` for prerequisites.
 
 ## Support
 
@@ -128,4 +144,4 @@ This is a community-developed IdentityIQ plugin. It is **not** covered under Sai
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE.txt)
