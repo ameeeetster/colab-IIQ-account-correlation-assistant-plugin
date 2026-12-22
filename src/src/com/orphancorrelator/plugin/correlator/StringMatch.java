@@ -3,21 +3,19 @@ package com.orphancorrelator.plugin.correlator;
 import java.text.Normalizer;
 
 /**
- * Pure string-similarity and normalization helpers for the orphan matching
- * engine. IIQ/BeanShell ships none of these (no Jaro-Winkler, no Levenshtein),
- * so they are implemented here with no external dependencies.
+ * String comparison helpers for the matching engine. IIQ has none of these
+ * built in, and implementing them here avoids an extra library.
  *
- * All methods are null-safe and side-effect free. Similarity methods return a
- * ratio in [0.0, 1.0] where 1.0 is an exact (post-normalization) match.
+ * All methods accept null. Similarity methods return 0.0 to 1.0, where 1.0 means
+ * equal after normalization.
  */
 public final class StringMatch {
 
     private StringMatch() {}
 
     /**
-     * L2: defensive cap on inputs to the O(n*m) similarity metrics, to bound CPU
-     * and memory if a directory hands us a pathologically long attribute value.
-     * 256 is far beyond any real login, name, email local-part or DN leaf.
+     * Longest input compared. The metrics take time proportional to the product
+     * of both lengths, and no real login or name comes near 256 characters.
      */
     private static final int MAX_LEN = 256;
     private static String cap(String s) {
@@ -29,7 +27,7 @@ public final class StringMatch {
     // =====================================================================
 
     /**
-     * Normalize a LOGIN/username for comparison: strip a DOMAIN\ prefix, strip
+     * Normalize a login for comparison: strip a DOMAIN\ prefix, strip
      * an @domain suffix, lowercase, drop diacritics, then remove everything
      * that is not a letter or digit (dots, hyphens, underscores, spaces).
      * e.g. "WONKA\\John.Smith" -> "johnsmith", "john.smith@x.com" -> "johnsmith".
@@ -46,9 +44,9 @@ public final class StringMatch {
     }
 
     /**
-     * Normalize a NAME for token comparison: handle "Last, First" -> "first last",
+     * Normalize a name for token comparison: turn "Last, First" into "first last",
      * lowercase, drop diacritics, collapse non-alphanumeric runs to single spaces,
-     * and trim. Preserves word boundaries (unlike normLogin) so tokens survive.
+     * and trim. Unlike normLogin, it keeps the words separate.
      */
     public static String normName(String s) {
         if (s == null) { return ""; }
@@ -63,10 +61,9 @@ public final class StringMatch {
     }
 
     /**
-     * Normalize an IDENTIFIER (e.g. employee ID) for EXACT comparison: trim and
-     * lowercase only. Unlike normLogin it preserves dashes, dots and leading
-     * zeros, so "12-34" != "1234" and "00123" != "123" - critical because the
-     * employee-ID signal is the strongest and must not collide false-positively.
+     * Normalize an identifier such as an employee ID: trim and lowercase only.
+     * Dashes, dots and leading zeros stay, so "12-34" and "1234" differ. The
+     * employee ID carries the most weight, so a false match would be costly.
      */
     public static String normId(String s) {
         return (s == null) ? "" : s.trim().toLowerCase();
@@ -81,9 +78,8 @@ public final class StringMatch {
     }
 
     /**
-     * Remove accents/diacritics (e.g. "José" -> "Jose"). After the NFD strip,
-     * explicit transliterations handle characters NFD cannot decompose
-     * (ł, ø, ß, æ, đ, þ, œ) so European names normalize consistently.
+     * Remove accents, so "José" becomes "Jose". NFD cannot decompose ł, ø, ß, æ,
+     * đ, þ and œ, so the switch below handles them.
      */
     public static String stripDiacritics(String s) {
         if (s == null) { return ""; }
@@ -174,9 +170,8 @@ public final class StringMatch {
     }
 
     /**
-     * Canonical form of a given/first name for equality checks: normName()
-     * then nickname mapping ("Bob" -> "robert"). Returns the normalized input
-     * unchanged when no nickname mapping exists. Null-safe ("" for null).
+     * Normalized first name with nicknames resolved: "Bob" gives "robert". A name
+     * that is not in the list is returned normalized; null gives "".
      */
     public static String canonicalFirstName(String s) {
         String n = normName(s);
@@ -278,9 +273,8 @@ public final class StringMatch {
     }
 
     /**
-     * Token-set name similarity: order-independent overlap of name tokens.
-     * "John Smith" vs "Smith John" -> 1.0. Uses exact token equality after
-     * normName(); returns |intersection| / |union of distinct tokens|.
+     * Share of words two names have in common, in any order: "John Smith" and
+     * "Smith John" give 1.0.
      */
     public static double tokenSetRatio(String a, String b) {
         String na = normName(a), nb = normName(b);

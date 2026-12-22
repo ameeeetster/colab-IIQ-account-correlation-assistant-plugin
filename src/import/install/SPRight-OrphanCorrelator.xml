@@ -2,35 +2,53 @@
 <!DOCTYPE sailpoint PUBLIC "sailpoint.dtd" "sailpoint.dtd">
 <sailpoint>
 
-  <!-- READ right: open the plugin page, list applications, run a scan. -->
+  <!-- View only: open the page, list applications, run a scan. -->
   <SPRight name="ViewOrphanCorrelator"
            displayName="View Orphan Account Correlator">
     <Description>
-      Grants read-only access to the Orphan Account Correlator plugin page,
-      navigation icon, and scan results. Does NOT permit correlating accounts.
+      Open the Orphan Account Correlator page and run scans. Does not allow
+      linking accounts.
     </Description>
   </SPRight>
 
-  <!-- WRITE right: re-point links, delete empty dummies, launch approvals.
-       Required by the correlate, correlate-bulk and request-approval endpoints
-       so a view-only operator cannot mutate or delete identities. -->
+  <!-- Change: link accounts, delete empty dummies, request approvals. The
+       correlate and request-approval endpoints require it. -->
   <SPRight name="CorrelateOrphanAccount"
            displayName="Correlate Orphan Accounts">
     <Description>
-      Grants permission to perform correlation actions: re-point an orphan
-      account to a real identity (directly or via bulk), delete an emptied
-      dummy identity, and send a match to a manager for approval. Assign only
-      to operators trusted to change account-to-identity links.
+      Link an orphan account to an identity, one at a time or in bulk, delete
+      the emptied dummy identity, and send a match for approval. Assign only to
+      operators trusted to change who owns an account.
     </Description>
   </SPRight>
 
-  <!-- Capability bundling both rights for easy assignment -->
+  <!-- Kept out of OrphanCorrelatorAdmin so that it has to be granted on purpose. -->
+  <SPRight name="OverrideOrphanMatchThreshold"
+           displayName="Override Orphan Match Threshold">
+    <Description>
+      Allows requesting approval for a match that scores below matchThreshold.
+      A reason is required and is written to the audit log. Assign to as few
+      people as possible.
+    </Description>
+  </SPRight>
+
+  <Capability name="OrphanCorrelatorThresholdOverride"
+              displayName="Orphan Correlator Threshold Override">
+    <Description>
+      Assign in addition to OrphanCorrelatorAdmin to let an operator send
+      below-threshold matches for approval.
+    </Description>
+    <RightRefs>
+      <Reference class="sailpoint.object.SPRight" name="OverrideOrphanMatchThreshold"/>
+    </RightRefs>
+  </Capability>
+
+  <!-- View and correlate together. -->
   <Capability name="OrphanCorrelatorAdmin"
               displayName="Orphan Correlator Admin">
     <Description>
-      Full access to the Orphan Account Correlator plugin (view AND correlate).
-      Assign to IAM administrators who need to review and correlate orphaned
-      accounts. For review-only staff, assign the View right alone instead.
+      View and correlate orphan accounts. Does not include the threshold
+      override. For review-only staff, assign the View right alone.
     </Description>
     <RightRefs>
       <Reference class="sailpoint.object.SPRight" name="ViewOrphanCorrelator"/>

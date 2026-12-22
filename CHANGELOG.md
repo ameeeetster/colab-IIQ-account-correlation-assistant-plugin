@@ -2,99 +2,115 @@
 
 All notable changes to the IdentityIQ Account Correlation Assistant Plugin.
 
-## [2.0.2] - Approval workflow fixes
+## [2.0.11] - Approval path security fixes
 
-Found and fixed during runtime verification of the 2.0.1 security fixes on a live
-IIQ instance. None of these were flagged by the SailPoint review; all surfaced from
-actually exercising the approval flow end-to-end.
+Fixes from the second SailPoint security review. Versions 2.0.3 to 2.0.10 were lab
+builds and were not released.
+
+### Before you upgrade
+- Approve or reject pending approvals first. An approval already waiting
+  keeps the copy of the workflow it was launched with, so it completes under the
+  old rules.
+- The upgrade re-imports the workflow, email templates and rights. Changes you
+  made to them are overwritten, including a custom `orcFallbackApproverGroup`.
+- The approver workgroup is now skipped when the requester is a member of it. Those
+  requests go to `spadmin`, or are refused if `spadmin` sent them. Keep the people who
+  send requests out of the workgroup.
+
+### Security
+- The match threshold now applies to approval requests as well as direct
+  correlation. A below-threshold request needs the new
+  `OverrideOrphanMatchThreshold` right (capability
+  `OrphanCorrelatorThresholdOverride`, not included in
+  `OrphanCorrelatorAdmin`) and a reason. The reason is audited and shown to the
+  manager. The workflow re-checks score, right and reason immediately before
+  linking.
+- Approval requests are refused if the account does not exist, is on an
+  authoritative application, or already belongs to a correlated identity. Direct
+  correlation already had these checks. The workflow repeats them before linking.
+- A request is refused when the score cannot be verified. The score, explanation and
+  strategy shown to approvers are computed on the server. The client's values are
+  no longer used.
+- The requester can no longer own the approval. The fallback workgroup is skipped
+  if the requester belongs to it, and `spadmin` is skipped if they are the
+  requester. If nobody else qualifies, the request is refused. The identity check
+  ignores case.
+- `scan()` logs after validating the application, and the workflow checks before it
+  logs. Control characters and Unicode line separators are removed from logged
+  account names, including the ones in error messages and the matching engine.
+- A long comment could stop an audit record from being saved, because the database
+  rejects text over 450 characters. Long text is now shortened, and the full note
+  is stored with the event.
+- The server-verified score is audited before the workflow is launched.
 
 ### Fixed
-- **Approvers had no way to add a comment.** The Manager Approval and Identity
-  Confirmation steps' custom Forms placed every field inside a `type="datatable"`
-  section, which IIQ renders read-only regardless of any other setting. The
-  workflow's own comment-capture code was fully wired up but had nothing to
-  capture. Added a real editable comment field to both Forms.
-- **Submitted comments were silently dropped.** A Form field's submitted value
-  only flows back into the workflow case if its variable name is listed in that
-  Approval step's `send` attribute. The new comment fields were added to the
-  Form but not to `send`, so they stayed null. Both `send` lists were updated.
-- **A step-ending scoping bug crashed correlation silently.** A local variable
-  (`dummy`, the empty placeholder identity left behind after correlation) was
-  declared inside a nested `if` block, then referenced in an unrelated `catch`
-  block below where it was out of scope. Whenever the placeholder cleanup hit a
-  database constraint violation (common - see the 2.0.1 fix note on this same
-  cleanup), BeanShell threw an uncaught "Undefined argument" error that killed
-  the entire step with no further logging. Fixed by declaring the variable at
-  the correct scope.
-- **The result email could report "correlation failed" when it had actually
-  succeeded.** A case variable set inside one workflow Step's `<Script>` was
-  read back as null by the next step. Instrumented logging confirmed the
-  symptom (value present at the end of one step, null at the start of the
-  next) and a fix (also calling `WorkflowContext.setVariable()` at every
-  assignment point) resolved it - but that fix landed in the same pass as an
-  unrelated scoping-bug fix (see below), so the two were never isolated from
-  each other. A later review found the `setVariable()` javadoc explicitly
-  states it "is not necessary" for exactly this purpose, contradicting the
-  original theory. The actual root cause is now believed to be the scoping
-  bug in the same script, which threw an uncaught error that killed the step
-  before completion. The `setVariable()` calls are left in place (harmless)
-  but should not be read as a proven fix for a persistence issue that was
-  never actually confirmed to exist independently of the scoping bug.
-- **The approval-request email could show two different scores.** The "Score"
-  badge used the server-recomputed value (correct, per the 2.0.1 threshold
-  fix); the "Why" explanation text next to it was built from the raw
-  client-supplied text and could describe an entirely different, stale score.
-  Both now come from the same recomputed match.
+- Upgrades did not deliver workflow, email template or rights changes. IdentityIQ
+  imports only `import/upgrade/` when upgrading a plugin, and the package had no
+  such folder, so anyone who upgraded to 2.0.1 or 2.0.2 kept their old workflow. The
+  build now fills that folder.
+- The scoring engine is now its own class (`MatchEngine`), so the workflow can
+  re-score a match where there is no web server (`iiq console`, a task server).
+- Identity confirmation never linked an account. Choosing "Yes, this is my account"
+  rejected the request (approval targets `identity` and `both`, also in 2.0.2), and a
+  real "No" was audited as expired.
+- Browsers could keep the old page script after an upgrade. Its address now changes
+  with the version.
+- An aggregation could undo a link, because the plugin did not mark the account as
+  manually correlated. It now does, for direct links and approved requests.
+  Accounts linked by earlier versions are not changed.
+- "Account details" was always blank for the approver. It now shows the account's
+  status, last login and access, up to 50 items instead of 6. The work item
+  description no longer repeats them, because it holds only 1024 characters.
+- The confirmation box said an email had been sent even if the approver had no email
+  address. It now names anyone who cannot be emailed.
+- After an identity-only request, the confirmation banner named the manager.
+- The documentation said that clearing a pattern setting turns it off. Clearing it
+  restores the default list.
 
-### Fixed - second pass (pre-publish code review)
-A full review across the Java, AngularJS UI, and workflow XML/packaging before
-the public GitHub release, verifying the fixes above and independently
-checking for anything else. Findings:
-- **A real unguarded gap**, same class as the 2.0.1 approval-owner fix: if
-  the matched identity somehow failed to resolve, the workflow still routed
-  to Identity Confirmation, whose owner script has no null-guard of its own
-  (risking a silent auto-approve with no work item). Added a resolved-guard
-  variable; falls back to Manager Approval instead. No-op in normal use,
-  since the REST layer already validates the identity before launch -
-  defense in depth for any other caller of this workflow.
-- A workflow variable (`managerName`) was computed with real logic but never
-  actually read by anything - the approval owner is independently re-derived
-  by a separate, more complete algorithm. A comment calling it "the single
-  source of truth" was false; corrected. The dead computation was left in
-  place (still has diagnostic log value).
-- Two Java log statements logged raw client input instead of the sanitizing
-  wrapper used everywhere else in the file (incomplete 2.0.1 log-forging
-  fix) - completed. An unhandled null-pointer on a missing POST body on the
-  two single-item REST endpoints (the bulk endpoints already guarded this) -
-  fixed. A null element in a bulk request would abort the whole batch instead
-  of being reported as one failed item - fixed. ~105 lines of fully
-  duplicated, never-called scoring logic removed. One inconsistently
-  unwrapped `decache()` call fixed for consistency.
-- Both email templates' `<Body>` had a leading blank line before `<html>` -
-  harmless in practice, but contradicted the file's own documented detection
-  rule. Fixed. `build.xml` hardcoded the compiled jar's manifest version to
-  `1.0` regardless of the plugin's actual version - fixed.
+### Changed
+- Reworded the emails, page text, code comments and documentation.
 
-### Also
-- 1500+ test-lab Identity records with no email address were populated with a
-  placeholder so IIQ's own "no email address, skipping notification" guard
-  (present in `sailpoint.api.Workflower` itself, not this plugin) stopped
-  masking approval-flow tests. Not a plugin change - lab data only.
+## [2.0.2] - Approval workflow fixes
+
+Found while testing 2.0.1 on a live IIQ instance.
+
+### Fixed
+- Approvers could not add a comment. The form fields were in a `type="datatable"`
+  section, which IIQ always renders read-only. Both approval forms now have an
+  editable comment field, and its variable is in the step's `send` list, without
+  which the submitted text is dropped.
+- Correlation could stop without logging anything. When the database refused to
+  delete the empty placeholder identity, the error handler used a variable
+  (`dummy`) that was out of scope, and BeanShell ended the step.
+- The result email could say that correlation had failed when it had succeeded. The
+  scoping error above is the likely cause. The workflow also sets the variable
+  through `WorkflowContext.setVariable()`, which later steps need to see it.
+- The approval email could show two different scores. The score and the explanation
+  now come from the same calculation on the server.
+- If the matched identity could not be found, the workflow still went to Identity
+  Confirmation, where a missing owner means automatic approval. It now goes to
+  Manager Approval. The REST endpoint already checked for this.
+- Two log statements still wrote unsanitized client input.
+- A missing request body on the two single-item endpoints caused a null pointer
+  error, and an empty item in a bulk request stopped the whole batch.
+- Removed about 105 lines of unused scoring code.
+- Both email bodies had a blank line before `<html>`.
+- `build.xml` always wrote version `1.0` into the jar.
 
 ## [Planned - 2.1.0]
 
-### One-click approve/decline from email (parked 2026-07-03)
-Email buttons currently deep-link to the work item; the decision is made there.
-Planned: encode the decision in the button, land on a small plugin confirmation
-page (behind IIQ login/SSO), and complete the work item via a new authenticated
-REST endpoint. Design constraints agreed:
-- Decision applies on POST after an explicit Confirm click — never on page load
-  (mail scanners / Outlook link-preview follow links with the user's session).
-- Endpoint verifies authenticated user = work item owner, including workgroup
-  membership, server-side.
-- Real error messages for already-actioned / expired / not-yours.
-- Before building: verify the supported 8.5 API for programmatically completing
-  a work item with an approval decision (Workflower) against local JavaDocs.
+### Approve or decline from the email
+The email buttons open the work item, and the decision is made there. The plan is
+for each button to open a confirmation page behind the IIQ login, which completes
+the work item through a new REST endpoint.
+
+- The decision applies when the user clicks Confirm, never when the page loads,
+  because mail scanners and link previews open links.
+- The endpoint checks that the user owns the work item, directly or through a
+  workgroup.
+- The page says so if the item is already completed, expired or owned by someone
+  else.
+- The supported 8.5 API for completing a work item still has to be confirmed.
 
 ## [2.0.1] - Security review remediation
 
@@ -102,28 +118,28 @@ Addresses findings from the SailPoint security review of the published plugin.
 No functional changes to matching or approval routing beyond the fixes listed.
 
 ### Security
-- **Replaced the bundled AngularJS.** Releases 1.0.0 and 2.0.0 shipped a file whose banner
+- Replaced the bundled AngularJS. Releases 1.0.0 and 2.0.0 shipped a file whose banner
   read `AngularJS NES v1.9.10 / (c) 2023 HeroDevs, Inc.` under the HeroDevs NES licence,
   while the docs claimed plain AngularJS 1.8.0. NES is a commercial post-EOL support build
-  and is not redistributable in a public release. Now ships stock **AngularJS v1.8.3 (MIT)**.
+  and is not redistributable in a public release. It is now the standard AngularJS 1.8.3 (MIT).
   Licence text added in `THIRD-PARTY-NOTICES`.
-- **Match threshold is now enforced server-side.** `POST /orphan/correlate` and
+- The match threshold is now enforced on the server. `POST /orphan/correlate` and
   `/orphan/correlate-bulk` previously accepted any score; only the UI applied
   `matchThreshold`, so a hand-crafted request could correlate an account at any confidence.
   The server now recomputes the score and refuses below the threshold, and fails closed if
   the score cannot be verified.
-- **Approval work items are no longer logged before request validation**, and all
+- Approval requests are no longer logged before they are validated, and all
   request-supplied values written to the log are stripped of control characters and
   length-bounded (log-forging / log-flooding).
 
 ### Fixed
-- **Approval owner was reported incorrectly.** When the matched identity had no resolvable
+- The approval owner was reported incorrectly. When the matched identity had no resolvable
   manager, the UI stated the requester owned the approval. The work item actually goes to
   the `ServiceAccount-Approvers` workgroup, or to `spadmin` if that workgroup is absent.
   The REST layer now mirrors the workflow's own owner resolution (2-level manager walk,
   skipping inactive managers and the requester) and returns the true owner, and the UI
   shows an explicit warning when an approval escalates rather than reaching a manager.
-- **Duplicate-approval check no longer misfires on account names containing `_` or `%`.**
+- The duplicate approval check no longer misfires on account names containing `_` or `%`.
   These are SQL `LIKE` wildcards and `Filter.MatchMode` does not escape wildcards inside
   the value, so e.g. `svc_backup` also matched `svcXbackup` and produced a false
   "approval already pending". The account name is no longer interpolated into the `LIKE`
@@ -133,7 +149,7 @@ No functional changes to matching or approval routing beyond the fixes listed.
 ### Documentation
 - Installation guide referenced the 1.0.0 zip and a `/dist/` folder that does not exist;
   both now point at the Releases page.
-- Added the **required** post-install step to populate the `ServiceAccount-Approvers`
+- Added the required post-install step to populate the `ServiceAccount-Approvers`
   workgroup, which is imported empty.
 - README linked to `docs/01_Deployment_Guide.docx`, which is not in the repository; it now
   links to `docs/installation.md` and `docs/configuration.md`.
@@ -144,13 +160,13 @@ No functional changes to matching or approval routing beyond the fixes listed.
   IdentityIQ already HTML-escapes all variables passed into an HTML email template (IIQ 8.5
   System Configuration guide, "IdentityIQ Email Templates > HTML Escaping"). A guard comment
   was added to the template file recording the two conditions that keep that protection
-  working - the body must open with `<html>`, and the legacy `$(...)` syntax must never be
+  working: the body must open with `<html>`, and the legacy `$(...)` syntax must never be
   introduced.
 
 ## [2.0.0] - 2026-07-03
 
 ### 3-way approval routing
-- Approval target selector: route to **manager**, **identity** (matched person confirms ownership), or **both** (identity confirms first, then manager approves)
+- Approval target selector: route to the manager, the identity (the matched person confirms ownership), or both (identity confirms first, then manager approves)
 - Self-approval blocked: admin cannot send identity-path approval to themselves
 - Sequential two-step approval for "both" mode with comment carry-forward
 
@@ -161,33 +177,31 @@ No functional changes to matching or approval routing beyond the fixes listed.
 - `Workgroup-ServiceAccountApprovers.xml` auto-imported on plugin install
 
 ### Scoring engine improvements
-- **Inactive identity penalty removed** (-30 was masking valid matches) — inactive status now surfaced as a UI warning badge (`fa-user-times`) without distorting score
-- **Employee ID padding tolerance** — leading-zero normalised comparison scores +25 instead of -40 conflict penalty
-- **Nickname canonicalisation** — ~70 common English nicknames (Bob↔Robert, Bill↔William, etc.) via `StringMatch.canonicalFirstName()`
-- **Diacritics stripping** — post-NFD replacements for ł, ø, ß, æ, đ, þ, œ and their uppercase variants
-- **Email-is-login detection** — when the email local part equals the login, the username signal isn't double-counted (jsmith fix)
-- **Single-signal cap** — any match based on a single signal type capped at 94 (prevents a lone email match from scoring 100)
-- **Thin-evidence floor** — weak matches capped at `matchThreshold - 5` instead of hardcoded 79
+- Removed the inactive identity penalty (-30), which was hiding valid matches. Inactive identities now get a warning badge (`fa-user-times`)
+- Employee IDs that differ only in leading zeros score +25 instead of the -40 conflict penalty
+- About 70 common English nicknames are recognised (Bob and Robert, Bill and William) via `StringMatch.canonicalFirstName()`
+- ł, ø, ß, æ, đ, þ, œ and their uppercase forms are converted to plain letters
+- When the local part of the email equals the login, the username is not counted twice
+- A match based on a single signal type is capped at 94
+- Weak matches are capped at `matchThreshold - 5` instead of a fixed 79
 
 ### Batched candidate queries (performance)
-- 3-phase scan: extract all keys → bulk `Filter.in()` queries (chunks of 50) into shared candidate pool → per-orphan scoring against pool
+- The scan collects all keys, loads candidates with bulk `Filter.in()` queries (chunks of 50) into a shared pool, then scores each orphan against the pool
 - Pool cap: `Math.max(200, orphanCount * 2)` to bound memory
 - `Filter.ignoreCase(Filter.in())` with try/catch fallback (unverified on all IIQ versions)
-- Cached `filteredResults()` in UI — single computation with cache key, replaces 6+ redundant `.filter()` calls
+- Cached `filteredResults()` in the UI, which replaces 6+ redundant `.filter()` calls
 - Single-pass `recomputeCounts()` replaces 4 separate filter passes
 
 ### Email templates
 - Both templates rewritten as HTML table-based layout with inline styles (email-client safe)
 - Approval email: coloured confidence badge (green ≥80, amber 50-79, red <50), "Review & Approve" / "Review & Decline" deep-link buttons using `$spTools.formatURL`
 - Result email: green/red outcome banner, summary table
-- Bodies wrapped in `<html><body>` — IIQ determines HTML vs plain text by checking if body starts with `<html>`
+- Bodies wrapped in `<html><body>`, because IIQ treats a body as HTML only if it starts with `<html>`
 
 ### Bug fixes
-- **Hibernate session conflict on workflow launch** — removed `context.decache()` calls on objects the Workflower re-loads as approval owners
-- **Manager variable not surviving step hand-off** — owner script now resolves manager directly from matched identity instead of relying on a variable set in a prior step
-- **Email rendering as raw HTML** — wrapped template bodies in `<html><body>` tags (IIQ only renders HTML when body starts with `<html>`)
-
----
+- Hibernate session conflict on workflow launch: removed `context.decache()` calls on objects the Workflower re-loads as approval owners
+- The manager variable was lost between steps. The owner script now finds the manager from the matched identity
+- Emails showed raw HTML. Fixed by the `<html><body>` change above
 
 ## [1.0.0] - 2026-06-03
 
@@ -213,9 +227,8 @@ No functional changes to matching or approval routing beyond the fixes listed.
 - Native IIQ AuditEvent trail (no custom database tables)
 - Structured approval and result email templates
 - Defensive nav-icon snippet (try/catch, duplicate-injection guard)
-- Bundled AngularJS (self-contained - works on all IIQ builds). NOTE: the file actually
-  shipped in 1.0.0 and 2.0.0 was a HeroDevs NES v1.9.10 build, not the 1.8.0 stated here.
-  Corrected in 2.0.1 - see that entry.
+- Bundled AngularJS. The file in 1.0.0 and 2.0.0 was a HeroDevs NES v1.9.10 build, not
+  the 1.8.0 stated at the time. Replaced in 2.0.1.
 - Manual Angular bootstrap with readiness poller (no ng-app race)
 - Pre-scan landing page with empty state
 - Compact post-scan toolbar with scan-again and refresh

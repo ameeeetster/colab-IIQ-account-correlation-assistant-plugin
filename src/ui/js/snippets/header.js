@@ -1,14 +1,9 @@
 /**
- * Orphan Correlator - Header Snippet
- * Injects a nav icon into the IIQ top navigation bar.
- * Only rendered if the user has the ViewOrphanCorrelator SPRight
- * (enforced by the regexPattern/rightRequired in manifest.xml).
- */
-/*
- * Runs on EVERY IIQ page (for users with ViewOrphanCorrelator), so it is fully
- * defensive: never throws if a global is missing, never breaks a page with no
- * navbar, never injects a duplicate icon. Worst case it does nothing - it can
- * never interfere with the host page.
+ * Adds the plugin icon to the IIQ navigation bar. manifest.xml limits it to users
+ * with the ViewOrphanCorrelator right.
+ *
+ * This runs on every IIQ page, so it must never throw or change anything else. If
+ * something it needs is missing, it does nothing.
  */
 (function () {
     'use strict';
@@ -20,9 +15,9 @@
 
         jQuery(document).ready(function () {
             try {
-                if (jQuery('.orc-nav-icon').length > 0) { return; }      // already injected
+                if (jQuery('.orc-nav-icon').length > 0) { return; }      // already there
                 var anchor = jQuery('ul.navbar-right li:first');
-                if (anchor.length === 0) { return; }                    // no top navbar - skip
+                if (anchor.length === 0) { return; }                    // no navigation bar
                 anchor.before(
                     '<li class="dropdown">' +
                       '<a href="' + pluginPageUrl + '"' +
@@ -32,7 +27,7 @@
                       '</a>' +
                     '</li>'
                 );
-            } catch (inner) { /* never let the nav icon break the host page */ }
+            } catch (inner) { /* leave the page alone */ }
         });
-    } catch (outer) { /* swallow - snippet must be invisible on failure */ }
+    } catch (outer) { /* leave the page alone */ }
 }());

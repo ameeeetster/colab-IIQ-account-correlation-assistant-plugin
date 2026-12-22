@@ -1,6 +1,8 @@
 package com.orphancorrelator.plugin.correlator;
 
+import com.orphancorrelator.plugin.workflow.ApprovalGuard;
 import sailpoint.object.*;
+import sailpoint.api.ObjectUtil;
 import sailpoint.api.SailPointContext;
 import sailpoint.api.Workflower;
 import sailpoint.rest.plugin.BasePluginResource;
@@ -15,84 +17,45 @@ import org.apache.log4j.Logger;
 
 import java.util.*;
 
+import static com.orphancorrelator.plugin.correlator.MatchEngine.*;
+
 /**
- * Orphan Account Correlator - REST Resource
+ * REST endpoints for the Orphan Account Correlator page.
  *
- * Endpoints:
- *   GET  /applications     - List non-authoritative apps with count of dummy-owned links
- *   GET  /scan             - Scan an app, fuzzy-match dummy-owned links to real identities
- *   POST /correlate        - Re-point a link from dummy to real; delete dummy if empty
- *   POST /request-approval - Launch manager approval workflow
+ *   GET  /orphan/permissions            what the current user may do
+ *   GET  /orphan/applications           applications with orphans, and how many
+ *   GET  /orphan/scan                   suggest an identity for each orphan
+ *   POST /orphan/correlate              link one account to an identity
+ *   POST /orphan/correlate-bulk         the same for up to 100 accounts
+ *   POST /orphan/request-approval       ask for approval before linking
+ *   POST /orphan/request-approval-bulk  the same for up to 50 accounts
  *
- * Dummy-owned mode: We look for Links whose owning identity has correlated=false.
- * Those are placeholder identities IIQ created during aggregation. We fuzzy-match
- * to correlated=true identities (real HR-correlated). When admin confirms, we
- * re-point the Link to the real identity and delete the dummy if it has no
- * remaining links. Authoritative source apps are never scanned.
+ * An orphan is a Link whose owner has correlated=false: a placeholder ("dummy")
+ * identity that IIQ created during aggregation. Correlating re-points the Link
+ * to a real identity and deletes the dummy if nothing else refers to it.
+ * Authoritative applications are never scanned.
  */
 @Path("orphan")
 public class OrphanCorrelatorResource extends BasePluginResource {
 
     private static final Logger log = Logger.getLogger("com.orphancorrelator.plugin.correlator.OrphanCorrelatorResource");
 
-    private static final String PLUGIN_NAME    = "OrphanCorrelator";
     private static final String SETTING_APP    = "applicationName";
 
-    // Approval WorkflowCase name prefix - used to launch, to block duplicates,
-    // and (in scan) to detect accounts that already have a pending approval.
+    // Approval case names start with this. Used to launch, to block duplicates and
+    // to show accounts that are already waiting for approval.
     private static final String CASE_PREFIX    = "Orphan Correlation Approval: ";
 
-    // Fallback approver workgroup. MUST match the initializer of the
-    // orcFallbackApproverGroup variable in Workflow-OrphanCorrelationApproval
-    // and the Identity name in Workgroup-ServiceAccountApprovers.xml.
+    // Used only if the workflow variable orcFallbackApproverGroup has no value.
+    // Same name as in Workgroup-ServiceAccountApprovers.xml.
     private static final String FALLBACK_APPROVER_GROUP = "ServiceAccount-Approvers";
 
-    // ---- Configurable account-attribute candidate lists (Compass-generic) ----
-    // The matching engine resolves each "logical field" (email, login, first/last
-    // name, display name) from the FIRST non-empty account attribute in these
-    // comma-separated candidate lists. Defaults cover AD, LDAP, JDBC, SCIM, etc.
-    // Identity side uses standard attributes (email, name, firstname, lastname,
-    // displayName) by default, PLUS optional identity-side employeeId/department/
-    // company attributes when their names are configured (see SETTING_ID_* below).
-    private static final String SETTING_EMAIL_ATTRS   = "emailAccountAttributes";
-    private static final String SETTING_UPN_ATTRS     = "upnAccountAttributes";
-    private static final String SETTING_LOGIN_ATTRS   = "loginAccountAttributes";
-    private static final String SETTING_FIRST_ATTRS   = "firstNameAccountAttributes";
-    private static final String SETTING_LAST_ATTRS    = "lastNameAccountAttributes";
-    private static final String SETTING_DISPLAY_ATTRS = "displayNameAccountAttributes";
-    private static final String SETTING_EMPID_ATTRS   = "employeeIdAccountAttributes";
-    private static final String SETTING_DEPT_ATTRS    = "departmentAccountAttributes";
-    private static final String SETTING_COMPANY_ATTRS = "companyAccountAttributes";
-    private static final String SETTING_MANAGER_ATTRS = "managerAccountAttributes";
-    private static final String SETTING_SERVICE_PATTS = "serviceAccountPatterns";
-    private static final String SETTING_ADMIN_PATTS   = "adminAccountPatterns";
-    private static final String SETTING_TEST_PATTS    = "testAccountPatterns";
-    private static final String SETTING_MAX_SCAN      = "maxScanResults";
-
-    // Identity-side STRONG attribute NAMES (optional; used only if configured AND
-    // searchable). Blank = signal not used. Keeps the plugin generic per decision.
-    private static final String SETTING_ID_EMPID_ATTR   = "identityEmployeeIdAttribute";
-    private static final String SETTING_ID_DEPT_ATTR    = "identityDepartmentAttribute";
-    private static final String SETTING_ID_COMPANY_ATTR = "identityCompanyAttribute";
-
-    // Scoring knobs
-    private static final String SETTING_CAND_LIMIT      = "candidateLimit";
-    private static final String SETTING_MATCH_THRESHOLD = "matchThreshold";
-    private static final String SETTING_GAP             = "ambiguityGap";
-
-    private static final String DEF_EMAIL_ATTRS   = "email,mail,emailAddress,email_address,workEmail";
-    private static final String DEF_UPN_ATTRS      = "userPrincipalName,upn,onPremisesUserPrincipalName";
-    private static final String DEF_LOGIN_ATTRS    = "accountName,sAMAccountName,uid,userName,user_name,userid,login,user,cn,onPremisesSamAccountName";
-    private static final String DEF_FIRST_ATTRS    = "firstname,firstName,first_name,givenName,givenname,fname";
-    private static final String DEF_LAST_ATTRS     = "lastname,lastName,last_name,sn,surname,familyName,lname";
-    private static final String DEF_DISPLAY_ATTRS  = "displayName,displayname,fullName,fullname,full_name,name,cn";
-    private static final String DEF_EMPID_ATTRS    = "employeeID,employeeId,employeeNumber,employee_number,emp_no,staff_number,personnelNumber";
-    private static final String DEF_DEPT_ATTRS     = "department,dept,departmentName";
-    private static final String DEF_COMPANY_ATTRS  = "company,companyName,organisation,organization,org";
-    private static final String DEF_MANAGER_ATTRS  = "manager,managerName,manager_email,managerEmail";
-    private static final String DEF_SERVICE_PATTS  = "svc,sa,bot,service,system,slack,app,batch,robot,integration,api,daemon,noreply";
-    private static final String DEF_ADMIN_PATTS    = "admin,adm,priv,pua,pa,elevated,root,superuser,sudo";
-    private static final String DEF_TEST_PATTS     = "test,tst,qa,uat,demo,sample,dummy,training,sandbox";
+    /** Scoring lives in MatchEngine so that the workflow can use it too. */
+    private final MatchEngine engine = new MatchEngine(new MatchEngine.Settings() {
+        public String get(String key) {
+            return getSettingString(key);
+        }
+    });
 
     @Override
     public String getPluginName() {
@@ -101,10 +64,9 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
     // =========================================================================
     // GET /orphan/permissions
-    // Reports whether the current user may perform correlation actions, so the
-    // UI can hide the Correlate / Approval controls from view-only operators.
-    // Mirrors how @RequiredRight treats a SystemAdministrator (who passes the
-    // right check without the right being explicitly listed).
+    // Lets the UI hide actions the user may not perform. The endpoints enforce the
+    // rights themselves. A SystemAdministrator passes without holding the right,
+    // as with @RequiredRight.
     // =========================================================================
     @GET
     @Path("permissions")
@@ -112,26 +74,29 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     @RequiredRight("ViewOrphanCorrelator")
     public Response permissions() {
         boolean canCorrelate = false;
+        boolean canOverride  = false;
         try {
             if (Capability.hasSystemAdministrator(getLoggedInUserCapabilities())) {
                 canCorrelate = true;
+                canOverride  = true;
             } else {
                 Collection<String> rights = getLoggedInUserRights();
                 canCorrelate = (rights != null) && rights.contains("CorrelateOrphanAccount");
+                canOverride  = (rights != null) && rights.contains(ApprovalGuard.OVERRIDE_RIGHT);
             }
         } catch (Exception ex) {
             log.warn("OrphanCorrelatorResource: permissions() check failed; defaulting canCorrelate=false. "
-                    + ex.getMessage());
+                    + forLog(ex.getMessage()));
         }
         Map<String, Object> m = new HashMap<String, Object>();
         m.put("canCorrelate", Boolean.valueOf(canCorrelate));
+        m.put("canOverrideThreshold", Boolean.valueOf(canOverride));
         return Response.ok(m).build();
     }
 
     // =========================================================================
     // GET /orphan/applications
-    // Returns all NON-AUTHORITATIVE applications with the count of links whose
-    // owning identity is a placeholder/dummy (correlated=false).
+    // Non-authoritative applications that have orphans, with the number of orphans.
     // =========================================================================
     @GET
     @Path("applications")
@@ -144,14 +109,9 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         try {
             SailPointContext ctx = getContext();
 
-            // Scale: instead of one COUNT query per application (90 apps = 90
-            // round-trips on every page load / refresh), compute every orphan count
-            // in a SINGLE grouped aggregate over Link - the same pattern IIQ's OOTB
-            // Uncorrelated Accounts report uses (GROUP BY application, count(*)).
-            // Dummy-owned link = identity not null AND identity.correlated=false;
-            // authoritative source apps are excluded in the query. Only applications
-            // that actually have orphans come back (count > 0), which is exactly what
-            // the dropdown is for.
+            // One grouped query for all applications. A count per application would
+            // mean one round trip each on every page load. Applications without
+            // orphans do not come back, so the dropdown leaves them out.
             QueryOptions qo = new QueryOptions();
             qo.addFilter(Filter.notnull("identity"));
             qo.addFilter(Filter.eq("identity.correlated", new Boolean(false)));
@@ -171,7 +131,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 while (it != null && it.hasNext()) {
                     Object[] row = it.next();
                     String name = (String) row[0];
-                    int orphanCount = Util.otoi(row[1]);   // count(*) returns Long/BigInteger
+                    int orphanCount = Util.otoi(row[1]);   // Long or BigInteger
                     if (Util.isNullOrEmpty(name) || orphanCount <= 0) { continue; }
 
                     Map<String, Object> entry = new HashMap<String, Object>();
@@ -196,8 +156,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
     // =========================================================================
     // GET /orphan/scan?application=<appName>
-    // Scans for links owned by DUMMY identities and fuzzy-matches against
-    // correlated (real) identities.
+    // Finds links owned by dummies and scores real identities against each.
     // =========================================================================
     @GET
     @Path("scan")
@@ -206,9 +165,6 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     public Response scan(@QueryParam("application") String applicationParam,
                          @QueryParam("offset") Integer offsetParam,
                          @QueryParam("limit")  Integer limitParam) {
-
-        log.info("OrphanCorrelatorResource: scan() called for application=["
-                 + applicationParam + "] offset=[" + offsetParam + "] limit=[" + limitParam + "]");
 
         List<MatchResult> results = new ArrayList<MatchResult>();
 
@@ -238,36 +194,31 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                         + "Authoritative apps drive identity creation and must not be re-correlated.");
             }
 
-            // C3 + chunked scan: a scan runs in-request and fires several candidate
-            // queries PER orphan, so one unbounded synchronous request can time out
-            // the browser/load-balancer and pin a Tomcat thread on large apps. The
-            // UI therefore scans in PAGES: it asks for a window [offset, offset+limit)
-            // at a time and accumulates client-side behind a progress bar. Each
-            // request stays short. `maxScanResults` (default 1000) is the per-request
-            // SAFETY CAP - a single request can never process more than this many,
-            // however large a `limit` the caller asks for.
-            int batchCap = settingInt(SETTING_MAX_SCAN, 1000);
+            log.info("OrphanCorrelatorResource: scan() called for application=[" + forLog(app.getName())
+                     + "] offset=[" + offsetParam + "] limit=[" + limitParam + "]");
+
+            // A scan runs several queries per orphan inside the request, so one
+            // request for a large application could time out and hold a Tomcat
+            // thread. The UI asks for one page at a time, and maxScanResults caps
+            // what any single request may ask for.
+            int batchCap = engine.settingInt(SETTING_MAX_SCAN, 1000);
             if (batchCap < 1) { batchCap = 1; }
 
             int offset = (offsetParam != null && offsetParam.intValue() > 0) ? offsetParam.intValue() : 0;
             int limit  = (limitParam  != null && limitParam.intValue()  > 0) ? limitParam.intValue()  : batchCap;
             if (limit > batchCap) { limit = batchCap; }
 
-            // Total orphan count for this app (cheap, indexed) - lets the UI show
-            // progress and know when it has fetched everything.
+            // The total lets the UI show progress and know when it has everything.
             QueryOptions countQo = new QueryOptions();
             countQo.addFilter(Filter.eq("application.name", appName));
             countQo.addFilter(Filter.notnull("identity"));
             countQo.addFilter(Filter.eq("identity.correlated", new Boolean(false)));
             int total = ctx.countObjects(Link.class, countQo);
 
-            // C2: collect the orphan Link IDs for THIS PAGE via a projection query
-            // first, then close that cursor before processing. The per-row
-            // ctx.decache() below (needed so candidate identities don't accumulate
-            // in the session) therefore never runs against an OPEN search iterator -
-            // which could otherwise detach the Hibernate cursor / throw
-            // LazyInitializationException. Stable nativeIdentity ordering makes the
-            // paging deterministic across requests.
+            // Read this page's Link ids and close the cursor before processing. The
+            // decache() calls below would detach an open cursor and could cause a
+            // LazyInitializationException. The fixed sort order keeps pages stable
+            // between requests.
             QueryOptions qo = new QueryOptions();
             qo.addFilter(Filter.eq("application.name", appName));
             qo.addFilter(Filter.notnull("identity"));
@@ -290,20 +241,20 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             // ---- Phase 1: load orphan links and extract account profiles ----
             List<Link> orphanLinks = new ArrayList<Link>();
             List<String[]> profiles = new ArrayList<String[]>();
-            // Profile indices: 0=email, 1=upn, 2=login, 3=first, 4=last, 5=display, 6=empId, 7=dept, 8=company, 9=manager
-            String cfgEmailAttrs   = setting(SETTING_EMAIL_ATTRS,   DEF_EMAIL_ATTRS);
-            String cfgUpnAttrs     = setting(SETTING_UPN_ATTRS,     DEF_UPN_ATTRS);
-            String cfgLoginAttrs   = setting(SETTING_LOGIN_ATTRS,   DEF_LOGIN_ATTRS);
-            String cfgFirstAttrs   = setting(SETTING_FIRST_ATTRS,   DEF_FIRST_ATTRS);
-            String cfgLastAttrs    = setting(SETTING_LAST_ATTRS,    DEF_LAST_ATTRS);
-            String cfgDisplayAttrs = setting(SETTING_DISPLAY_ATTRS, DEF_DISPLAY_ATTRS);
-            String cfgEmpIdAttrs   = setting(SETTING_EMPID_ATTRS,   DEF_EMPID_ATTRS);
-            String cfgDeptAttrs    = setting(SETTING_DEPT_ATTRS,    DEF_DEPT_ATTRS);
-            String cfgCompanyAttrs = setting(SETTING_COMPANY_ATTRS, DEF_COMPANY_ATTRS);
-            String cfgManagerAttrs = setting(SETTING_MANAGER_ATTRS, DEF_MANAGER_ATTRS);
-            String idEmpAttr  = trimToNull(getSettingString(SETTING_ID_EMPID_ATTR));
-            String idDeptAttr = trimToNull(getSettingString(SETTING_ID_DEPT_ATTR));
-            String idCompAttr = trimToNull(getSettingString(SETTING_ID_COMPANY_ATTR));
+            // 0=email 1=upn 2=login 3=first 4=last 5=display 6=empId 7=dept 8=company 9=manager
+            String cfgEmailAttrs   = engine.setting(SETTING_EMAIL_ATTRS,   DEF_EMAIL_ATTRS);
+            String cfgUpnAttrs     = engine.setting(SETTING_UPN_ATTRS,     DEF_UPN_ATTRS);
+            String cfgLoginAttrs   = engine.setting(SETTING_LOGIN_ATTRS,   DEF_LOGIN_ATTRS);
+            String cfgFirstAttrs   = engine.setting(SETTING_FIRST_ATTRS,   DEF_FIRST_ATTRS);
+            String cfgLastAttrs    = engine.setting(SETTING_LAST_ATTRS,    DEF_LAST_ATTRS);
+            String cfgDisplayAttrs = engine.setting(SETTING_DISPLAY_ATTRS, DEF_DISPLAY_ATTRS);
+            String cfgEmpIdAttrs   = engine.setting(SETTING_EMPID_ATTRS,   DEF_EMPID_ATTRS);
+            String cfgDeptAttrs    = engine.setting(SETTING_DEPT_ATTRS,    DEF_DEPT_ATTRS);
+            String cfgCompanyAttrs = engine.setting(SETTING_COMPANY_ATTRS, DEF_COMPANY_ATTRS);
+            String cfgManagerAttrs = engine.setting(SETTING_MANAGER_ATTRS, DEF_MANAGER_ATTRS);
+            String idEmpAttr  = engine.trimToNull(getSettingString(SETTING_ID_EMPID_ATTR));
+            String idDeptAttr = engine.trimToNull(getSettingString(SETTING_ID_DEPT_ATTR));
+            String idCompAttr = engine.trimToNull(getSettingString(SETTING_ID_COMPANY_ATTR));
 
             Set<String> allEmails   = new HashSet<String>();
             Set<String> allLogins   = new HashSet<String>();
@@ -316,7 +267,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 try {
                     orphan = ctx.getObjectById(Link.class, linkId);
                 } catch (Exception ex) {
-                    log.warn("OrphanCorrelatorResource: failed to load link [" + linkId + "]. " + ex.getMessage());
+                    log.warn("OrphanCorrelatorResource: failed to load link [" + linkId + "]. " + forLog(ex.getMessage()));
                 }
                 if (orphan == null) {
                     orphanLinks.add(null);
@@ -325,18 +276,18 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 }
                 orphanLinks.add(orphan);
                 String nativeId = orphan.getNativeIdentity();
-                String dn = firstNonEmpty(attr(orphan, "distinguishedName"), nativeId);
-                String acctEmail   = firstAccountValue(orphan, cfgEmailAttrs);
-                String acctUpn     = firstAccountValue(orphan, cfgUpnAttrs);
-                String acctLogin   = firstAccountValue(orphan, cfgLoginAttrs);
-                if (Util.isNullOrEmpty(acctLogin)) { acctLogin = cnFromDn(dn); }
-                String acctFirst   = firstAccountValue(orphan, cfgFirstAttrs);
-                String acctLast    = firstAccountValue(orphan, cfgLastAttrs);
-                String acctDisplay = firstAccountValue(orphan, cfgDisplayAttrs);
-                String acctEmpId   = firstAccountValue(orphan, cfgEmpIdAttrs);
-                String acctDept    = firstAccountValue(orphan, cfgDeptAttrs);
-                String acctCompany = firstAccountValue(orphan, cfgCompanyAttrs);
-                String acctManager = firstAccountValue(orphan, cfgManagerAttrs);
+                String dn = engine.firstNonEmpty(engine.attr(orphan, "distinguishedName"), nativeId);
+                String acctEmail   = engine.firstAccountValue(orphan, cfgEmailAttrs);
+                String acctUpn     = engine.firstAccountValue(orphan, cfgUpnAttrs);
+                String acctLogin   = engine.firstAccountValue(orphan, cfgLoginAttrs);
+                if (Util.isNullOrEmpty(acctLogin)) { acctLogin = engine.cnFromDn(dn); }
+                String acctFirst   = engine.firstAccountValue(orphan, cfgFirstAttrs);
+                String acctLast    = engine.firstAccountValue(orphan, cfgLastAttrs);
+                String acctDisplay = engine.firstAccountValue(orphan, cfgDisplayAttrs);
+                String acctEmpId   = engine.firstAccountValue(orphan, cfgEmpIdAttrs);
+                String acctDept    = engine.firstAccountValue(orphan, cfgDeptAttrs);
+                String acctCompany = engine.firstAccountValue(orphan, cfgCompanyAttrs);
+                String acctManager = engine.firstAccountValue(orphan, cfgManagerAttrs);
 
                 profiles.add(new String[] { acctEmail, acctUpn, acctLogin, acctFirst, acctLast,
                         acctDisplay, acctEmpId, acctDept, acctCompany, acctManager });
@@ -352,21 +303,19 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             }
 
             // ---- Phase 2: batch candidate retrieval ----
-            // One bulk query per signal type instead of 7 per orphan.
+            // One query per signal type for the whole page.
             Map<String, Identity> candidatePool = new LinkedHashMap<String, Identity>();
-            // Pool cap scales with the page size so large pages don't starve later
-            // orphans of pool slots (floor of 200 preserves small-page behaviour).
+            // The cap grows with the page so that later orphans still get candidates.
             int batchQueryLimit = Math.max(200, linkIds.size() * 2);
 
-            // Each batch query is individually guarded: a failed bulk query (e.g.
-            // Filter.ignoreCase(Filter.in(...)) unsupported on a given DB/version)
-            // must degrade to the per-orphan fallback in Phase 3, never 500 the scan.
+            // If a bulk query fails (for example a database that rejects
+            // ignoreCase with in), Phase 3 looks the candidates up per orphan.
             if (!allEmails.isEmpty()) {
                 try {
                     batchQueryIdentities(ctx, candidatePool, "email", new ArrayList<String>(allEmails), batchQueryLimit);
                 } catch (Exception ex) {
                     log.warn("OrphanCorrelatorResource: batch email query failed; relying on per-orphan fallback. "
-                             + ex.getMessage());
+                             + forLog(ex.getMessage()));
                 }
             }
             if (!allLogins.isEmpty()) {
@@ -374,7 +323,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     batchQueryIdentities(ctx, candidatePool, "name", new ArrayList<String>(allLogins), batchQueryLimit);
                 } catch (Exception ex) {
                     log.warn("OrphanCorrelatorResource: batch login/name query failed; relying on per-orphan fallback. "
-                             + ex.getMessage());
+                             + forLog(ex.getMessage()));
                 }
             }
             if (!allEmpIds.isEmpty() && !Util.isNullOrEmpty(idEmpAttr)) {
@@ -382,7 +331,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     batchQueryIdentities(ctx, candidatePool, idEmpAttr, new ArrayList<String>(allEmpIds), batchQueryLimit);
                 } catch (Exception ex) {
                     log.warn("OrphanCorrelatorResource: batch employeeId query failed (is [" + idEmpAttr
-                             + "] searchable?). Falling back to per-orphan. " + ex.getMessage());
+                             + "] searchable?). Falling back to per-orphan. " + forLog(ex.getMessage()));
                 }
             }
             if (!allDisplays.isEmpty()) {
@@ -390,7 +339,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     batchQueryIdentities(ctx, candidatePool, "displayName", new ArrayList<String>(allDisplays), batchQueryLimit);
                 } catch (Exception ex) {
                     log.warn("OrphanCorrelatorResource: batch displayName query failed; relying on per-orphan fallback. "
-                             + ex.getMessage());
+                             + forLog(ex.getMessage()));
                 }
             }
             if (!allFirstLast.isEmpty()) {
@@ -408,24 +357,22 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                             }
                         } catch (Exception ex) {
                             log.warn("OrphanCorrelatorResource: first/last batch query failed for ["
-                                     + key + "]; relying on per-orphan fallback. " + ex.getMessage());
+                                     + forLog(key) + "]; relying on per-orphan fallback. " + forLog(ex.getMessage()));
                         }
                     }
                 }
             }
-            // Login prefix queries (token starts-with) — still per-orphan because
-            // prefix LIKE queries can't be meaningfully batched via Filter.in().
-            // But these only fire when earlier queries didn't fill the candidate pool,
-            // so they run infrequently.
+            // Prefix matches on the login cannot be batched with Filter.in(). They
+            // run per orphan in collectCandidates(), when the pool has no strong match.
 
             log.info("OrphanCorrelatorResource: batch candidate retrieval loaded "
                      + candidatePool.size() + " unique candidates from "
                      + linkIds.size() + " orphans.");
 
             // ---- Phase 3: score each orphan against pre-fetched candidates ----
-            int candLimit = settingInt(SETTING_CAND_LIMIT, 25);
-            int matchThreshold = settingInt(SETTING_MATCH_THRESHOLD, 70);
-            int gap            = settingInt(SETTING_GAP, 8);
+            int candLimit = engine.settingInt(SETTING_CAND_LIMIT, 25);
+            int matchThreshold = engine.settingInt(SETTING_MATCH_THRESHOLD, 70);
+            int gap            = engine.settingInt(SETTING_GAP, 8);
             int count = 0;
 
             for (int idx = 0; idx < linkIds.size(); idx++) {
@@ -437,7 +384,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     count++;
                     String nativeId = orphan.getNativeIdentity();
                     String dummy = (orphan.getIdentity() != null) ? orphan.getIdentity().getName() : null;
-                    String dn = firstNonEmpty(attr(orphan, "distinguishedName"), nativeId);
+                    String dn = engine.firstNonEmpty(engine.attr(orphan, "distinguishedName"), nativeId);
 
                     String acctEmail = prof[0], acctUpn = prof[1], acctLogin = prof[2];
                     String acctFirst = prof[3], acctLast = prof[4], acctDisplay = prof[5];
@@ -446,20 +393,19 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     MatchResult result = new MatchResult();
                     result.setNativeIdentity(nativeId);
                     result.setApplicationName(appName);
-                    result.setDisplayName(firstNonEmpty(acctDisplay, acctLogin, nativeId));
+                    result.setDisplayName(engine.firstNonEmpty(acctDisplay, acctLogin, nativeId));
                     result.setDistinguishedName(dn);
                     result.setDummyIdentityName(dummy);
 
-                    String svcKey = firstNonEmpty(acctLogin, nativeId);
-                    boolean isService = looksLikeServiceAccount(svcKey);
-                    boolean isAdmin   = looksLikeAdminAccount(svcKey);
-                    boolean isTest    = looksLikeTestAccount(svcKey);
+                    String svcKey = engine.firstNonEmpty(acctLogin, nativeId);
+                    boolean isService = engine.looksLikeServiceAccount(svcKey);
+                    boolean isAdmin   = engine.looksLikeAdminAccount(svcKey);
+                    boolean isTest    = engine.looksLikeTestAccount(svcKey);
                     result.setTestAccount(isTest);
 
-                    // Select candidates relevant to THIS orphan from the shared pool.
-                    // Track whether any pool hit matched on a STRONG key (email/UPN,
-                    // login, or empId). Weak-only pool hits (displayName, first+last)
-                    // are not sufficient evidence that the pool covered this orphan.
+                    // Pick this orphan's candidates from the pool, and note whether any
+                    // matched on a strong key (email, UPN, login or employee ID). A hit
+                    // on name alone may mean the right identity did not fit the pool.
                     Map<String, Identity> cands = new LinkedHashMap<String, Identity>();
                     boolean hasStrongCandidate = false;
                     for (Map.Entry<String, Identity> pe : candidatePool.entrySet()) {
@@ -467,7 +413,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                         Identity ci = pe.getValue();
                         if (ci.getName().equals(dummy)) { continue; }
                         if (!Boolean.TRUE.equals(ci.isCorrelated())) { continue; }
-                        // Include if any key matches
+                        // Any matching key is enough
                         String ciEmail = (ci.getEmail() != null) ? ci.getEmail().toLowerCase() : "";
                         String ciName  = (ci.getName() != null) ? ci.getName().toLowerCase() : "";
                         String ciDisplay = (ci.getDisplayName() != null) ? ci.getDisplayName().toLowerCase() : "";
@@ -491,17 +437,14 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                             if (strongKey) { hasStrongCandidate = true; }
                         }
                     }
-                    // Fallback: run the thorough per-orphan query when the pool missed
-                    // this orphan entirely OR only produced weak-key hits (the pool cap
-                    // or a failed batch query may have dropped the strong candidate).
-                    // Additive: merges into cands, respecting candLimit via addCandidates.
+                    // Without a strong hit, query for this orphan alone and add to cands.
                     if (cands.isEmpty() || !hasStrongCandidate) {
                         try {
                             collectCandidates(ctx, cands, dummy, candLimit, acctEmail, acctUpn, acctLogin,
                                     acctFirst, acctLast, acctDisplay, acctEmpId, idEmpAttr);
                         } catch (Exception ex) {
                             log.warn("OrphanCorrelatorResource: per-orphan candidate fallback failed for ["
-                                     + nativeId + "]. " + ex.getMessage());
+                                     + forLog(nativeId) + "]. " + forLog(ex.getMessage()));
                         }
                     }
 
@@ -518,7 +461,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
                     List<ScoreCard> cards = new ArrayList<ScoreCard>();
                     for (Identity id : cands.values()) {
-                        cards.add(scoreCandidate(id, acctEmail, acctUpn, acctLogin, acctDisplay,
+                        cards.add(engine.scoreCandidate(id, acctEmail, acctUpn, acctLogin, acctDisplay,
                                 acctFirst, acctLast, acctEmpId, acctDept, acctCompany, acctManager,
                                 idEmpAttr, idDeptAttr, idCompAttr, isService, isAdmin, isTest));
                     }
@@ -542,9 +485,9 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     result.setMatchedIdentityInactive(best.inactive);
                     result.setMatchDetail(best.reasons.isEmpty()
                             ? ("Best score " + best.score + "/100.")
-                            : ("Best score " + best.score + "/100: " + joinCsv(best.reasons)));
-                    if (best.inactive) { result.addWarning("Matched identity is inactive - likely a leaver's account."); }
-                    if (best.cappedByFloor) { result.addWarning("Thin evidence - only weak or sparse signals available; score capped."); }
+                            : ("Best score " + best.score + "/100: " + engine.joinCsv(best.reasons)));
+                    if (best.inactive) { result.addWarning("The matched identity is inactive. The account probably belongs to someone who has left."); }
+                    if (best.cappedByFloor) { result.addWarning("Little evidence to compare, so the score is capped."); }
                     if (isService) { result.addWarning("Account matches a service-account pattern (penalty applied)."); }
                     if (isAdmin)   { result.addWarning("Account matches a privileged-account pattern (penalty applied)."); }
                     if (isTest)    { result.addWarning("Account matches a test-account pattern (penalty applied)."); }
@@ -556,22 +499,18 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     results.add(result);
                 } catch (Exception ex) {
                     log.error("OrphanCorrelatorResource: error processing link ["
-                            + (orphan != null ? orphan.getNativeIdentity() : linkIds.get(idx)) + "].", ex);
+                            + forLog(orphan.getNativeIdentity()) + "].", ex);
                     MatchResult errResult = new MatchResult();
-                    if (orphan != null) {
-                        errResult.setNativeIdentity(orphan.getNativeIdentity());
-                        errResult.setApplicationName(appName);
-                    }
-                    errResult.setErrorMessage("Processing error - see server logs.");
+                    errResult.setNativeIdentity(orphan.getNativeIdentity());
+                    errResult.setApplicationName(appName);
+                    errResult.setErrorMessage("This account could not be processed. Check the IIQ logs.");
                     results.add(errResult);
                 } finally {
-                    // Single-object decache of the orphan Link only: the shared
-                    // candidatePool identities must stay attached for later orphans,
-                    // so a full-session decache here would be wrong.
+                    // Only the orphan. The pooled identities are needed for the next ones.
                     try { ctx.decache(orphan); } catch (Exception ignore) {}
                 }
             }
-            // Decache the entire batch after processing — no open cursors at this point.
+            // Safe here: no cursor is open.
             try { ctx.decache(); } catch (Exception ignore) {}
 
             int returned = linkIds.size();
@@ -579,10 +518,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             log.info("OrphanCorrelatorResource: scan page complete - offset=" + offset
                      + " returned=" + returned + " total=" + total + " hasMore=" + hasMore);
 
-            // Flag accounts that already have an OPEN manager-approval workflow so
-            // the UI shows "Sent for Approval" (greyed) instead of the button. One
-            // bulk query (not per-row): collect pending case names, parse the
-            // nativeIdentity out of each, then mark matching results.
+            // Mark accounts that already wait for approval, so the UI disables the
+            // button. One query; the account name is read from the case name.
             try {
                 QueryOptions wcQo = new QueryOptions();
                 wcQo.addFilter(Filter.like("name", CASE_PREFIX, Filter.MatchMode.START));
@@ -607,18 +544,18 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     }
                 }
             } catch (Exception ex) {
-                log.warn("OrphanCorrelatorResource: pending-approval detection failed (non-fatal). " + ex.getMessage());
+                log.warn("OrphanCorrelatorResource: pending-approval detection failed; the scan continues. " + forLog(ex.getMessage()));
             }
 
             List<Map<String, Object>> mapped = toMapList(results);
             Map<String, Object> envelope = new HashMap<String, Object>();
             envelope.put("results",  mapped);
-            envelope.put("total",    Integer.valueOf(total));      // total orphans on this app
-            envelope.put("offset",   Integer.valueOf(offset));     // window start this page
-            envelope.put("limit",    Integer.valueOf(limit));      // window size this page
-            envelope.put("returned", Integer.valueOf(returned));   // rows actually in this page
-            envelope.put("hasMore",  Boolean.valueOf(hasMore));    // more pages remain
-            envelope.put("matchThreshold", Integer.valueOf(settingInt(SETTING_MATCH_THRESHOLD, 70)));
+            envelope.put("total",    Integer.valueOf(total));      // orphans on this application
+            envelope.put("offset",   Integer.valueOf(offset)); 
+            envelope.put("limit",    Integer.valueOf(limit)); 
+            envelope.put("returned", Integer.valueOf(returned));   // rows in this page
+            envelope.put("hasMore",  Boolean.valueOf(hasMore)); 
+            envelope.put("matchThreshold", Integer.valueOf(engine.settingInt(SETTING_MATCH_THRESHOLD, 70)));
             return Response.ok(envelope).build();
 
         } catch (Exception ex) {
@@ -629,8 +566,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
     // =========================================================================
     // POST /orphan/correlate
-    // Re-points dummy-owned link to a real identity. Deletes the dummy if it
-    // has no remaining links and is still correlated=false.
+    // Links one account to a real identity, without approval.
     // =========================================================================
     @POST
     @Path("correlate")
@@ -653,10 +589,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         String scoreStr       = body.get("score");
         String matchDetail    = body.get("matchDetail");
 
-        // SECURITY (SailPoint review): validate FIRST, then log. The previous order
-        // wrote attacker-controlled request fields to sailpoint.log before any check
-        // ran, so a rejected request could still inject forged lines into the log.
-        // forLog() strips control characters and bounds the length.
+        // Validate before logging, so a rejected request writes none of its own
+        // text to the log.
         if (Util.isNullOrEmpty(nativeIdentity) || Util.isNullOrEmpty(appName)
                 || Util.isNullOrEmpty(identityName)) {
             log.warn("OrphanCorrelatorResource: correlate() rejected - missing required fields.");
@@ -686,8 +620,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     // =========================================================================
     // POST /orphan/correlate-bulk
     // Body: { "items": [ {nativeIdentity, applicationName, identityName, strategy}, ... ] }
-    // Correlates every item in one request; returns a per-item result list and
-    // a success/failure tally. One bad item never aborts the rest.
+    // Returns one result per item and a tally. A bad item does not stop the rest.
     // =========================================================================
     @POST
     @Path("correlate-bulk")
@@ -707,10 +640,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                     .type(MediaType.APPLICATION_JSON).build();
         }
 
-        // Hard cap: each item re-points a link, commits, and the affected identities
-        // are refreshed (cube recompute) after the batch - so a synchronous bulk
-        // request must stay bounded to avoid HTTP timeout / thread-pin. 100 keeps a
-        // worst-case batch (100 distinct identities to refresh) within a request.
+        // Each item is a separate commit inside the request, so the batch is limited
+        // to keep the request short.
         int MAX_BULK = 100;
         if (items.size() > MAX_BULK) {
             return Response.status(Response.Status.BAD_REQUEST)
@@ -728,9 +659,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             int ok = 0, failed = 0;
             List<Map<String, Object>> results = new ArrayList<Map<String, Object>>();
             for (Map<String, String> it : items) {
-                // A null/malformed element must not abort the rest of the batch -
-                // report it as a failed item instead of letting it throw out to the
-                // outer catch, which would turn the whole request into a 500.
+                // Report a malformed item as failed. Letting it throw would turn the
+                // whole request into a 500.
                 if (it == null) {
                     Map<String, Object> r = new HashMap<String, Object>();
                     r.put("status", "error");
@@ -745,8 +675,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                         it.get("score"), it.get("matchDetail"), adminUser);
                 if ("success".equals(r.get("status"))) { ok++; } else { failed++; }
                 results.add(r);
-                // Bound session heap across a large batch (safe here - correlateOne
-                // has committed and closed its own iterators by now).
+                // Keeps memory flat over a large batch. Everything is committed by now.
                 try { ctx.decache(); } catch (Exception ignore) {}
             }
 
@@ -766,9 +695,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Core re-point of one orphan link to a correlated identity (deletes the
-     * dummy if it has no remaining links). Returns a status map; never throws.
-     * Shared by the single and bulk correlate endpoints.
+     * Link one orphan account to an identity and remove the dummy if it is empty.
+     * Used by the single and bulk endpoints. Returns a status map; never throws.
      */
     private Map<String, Object> correlateOne(SailPointContext ctx, String nativeIdentity,
                                              String appName, String identityName,
@@ -799,64 +727,24 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 r.put("status", "error"); r.put("error", "Target identity [" + identityName + "] is not correlated."); return r;
             }
 
-            QueryOptions qo = new QueryOptions();
-            qo.addFilter(Filter.eq("nativeIdentity", nativeIdentity));
-            qo.addFilter(Filter.eq("application.name", appName));
-            Iterator<Link> linkIter = ctx.search(Link.class, qo);
-            try {
-                if (linkIter != null && linkIter.hasNext()) { orphanLink = linkIter.next(); }
-            } finally {
-                Util.flushIterator(linkIter);
-            }
-
-            if (orphanLink == null) {
-                r.put("status", "error"); r.put("error", "Link not found: " + nativeIdentity + " on " + appName); return r;
-            }
-
-            // Safety guards (mirror scan()/the workflow): the UI only ever offers
-            // genuine orphans, but a direct REST call could target anything. Refuse
-            // authoritative applications, and refuse links that are not owned by an
-            // uncorrelated dummy - so we can never re-point an already-correctly-
-            // correlated account or touch an authoritative source app.
-            Application app = ctx.getObjectByName(Application.class, appName);
-            boolean authoritative = (app != null) && app.isAuthoritative();
-            if (app != null) { try { ctx.decache(app); } catch (Exception ignore) {} }
-            if (authoritative) {
+            // The UI offers only real orphans, but a direct REST call can name
+            // anything. These checks are shared with the approval path.
+            orphanLink = ApprovalGuard.findLink(ctx, nativeIdentity, appName);
+            String problem = ApprovalGuard.orphanProblem(ctx, orphanLink, nativeIdentity, appName);
+            if (problem != null) {
                 r.put("status", "error");
-                r.put("error", "Cannot correlate on authoritative application [" + appName + "].");
+                r.put("error", problem);
                 return r;
             }
+            dummyName = orphanLink.getIdentity().getName();
 
-            Identity currentOwner = orphanLink.getIdentity();
-            if (currentOwner == null || Boolean.TRUE.equals(currentOwner.isCorrelated())) {
-                r.put("status", "error");
-                r.put("error", "Account [" + nativeIdentity + "] is not an uncorrelated orphan; refusing to re-point.");
-                return r;
-            }
-            dummyName = currentOwner.getName();
+            // The score that counts is computed here, before the link is changed.
+            ScoreCard verified   = engine.recomputeScore(ctx, orphanLink, targetIdentity);
 
-            // C1 (council finding): re-derive the match score SERVER-SIDE for the
-            // chosen identity so the audit trail records what the engine computes,
-            // not a value asserted by the client. Done BEFORE the re-point - it uses
-            // the account attributes and the target identity's attributes, both of
-            // which are unaffected by re-pointing the link.
-            ScoreCard verified   = recomputeScore(ctx, orphanLink, targetIdentity);
-            String    serverScore   = (verified != null) ? String.valueOf(verified.score) : null;
-            String    serverReasons = (verified != null) ? joinCsv(verified.reasons)       : null;
-
-            // SECURITY (SailPoint review, "must change"): matchThreshold has to be
-            // enforced on the SERVER, not only in the UI. Previously the screen
-            // gated one-click correlate on (score >= matchThreshold) but this API
-            // did not, so a hand-crafted POST to /orphan/correlate or
-            // /orphan/correlate-bulk could link an account at ANY score - silently
-            // bypassing the guardrail the README advertises.
-            //
-            // Fail CLOSED: recomputeScore() returns null only on an exception or a
-            // missing link/identity, i.e. we could not establish the match quality.
-            // Correlating blind in that state is exactly what this check exists to
-            // prevent, so refuse rather than fall back to the client-asserted score
-            // (which is attacker-controlled on a hand-crafted request).
-            int minScore = settingInt(SETTING_MATCH_THRESHOLD, 70);
+            // matchThreshold is enforced here because a direct REST call bypasses
+            // the UI. If the score cannot be computed (null) the request is refused;
+            // the score sent by the client is never a substitute.
+            int minScore = engine.settingInt(SETTING_MATCH_THRESHOLD, 70);
             if (verified == null) {
                 log.warn("OrphanCorrelatorResource: refusing correlate of [" + forLog(nativeIdentity)
                          + "] to [" + forLog(identityName) + "] - server-side score verification"
@@ -866,6 +754,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                         + " correlation was refused. Re-run the scan and try again.");
                 return r;
             }
+            String serverScore   = String.valueOf(verified.score);
+            String serverReasons = engine.joinCsv(verified.reasons);
             if (verified.score < minScore) {
                 log.warn("OrphanCorrelatorResource: refusing correlate of [" + forLog(nativeIdentity)
                          + "] to [" + forLog(identityName) + "] - verified score " + verified.score
@@ -875,27 +765,27 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 r.put("matchThreshold", Integer.valueOf(minScore));
                 r.put("error", "Verified match score " + verified.score + "/100 is below the"
                         + " configured threshold of " + minScore + "/100. Correlation refused."
-                        + " Send this match for approval instead, or lower the matchThreshold"
-                        + " setting if this is expected.");
+                        + " You can send it for approval with an override reason (needs the right '"
+                        + ApprovalGuard.OVERRIDE_RIGHT + "').");
                 return r;
             }
 
             orphanLink.setIdentity(targetIdentity);
+            // Without this flag the next aggregation correlates the account again
+            // and can take it away from this identity.
+            orphanLink.setManuallyCorrelated(true);
             ctx.saveObject(orphanLink);
             ctx.saveObject(targetIdentity);
             ctx.commitTransaction();
 
             log.info("OrphanCorrelatorResource: re-pointed link [" + forLog(nativeIdentity)
-                     + "] from dummy [" + dummyName + "] to identity [" + forLog(identityName) + "]");
+                     + "] from dummy [" + forLog(dummyName) + "] to identity [" + forLog(identityName) + "]");
 
             if (dummyName != null) {
-                // The re-point above is already committed - the account IS correlated.
-                // Deleting the now-empty dummy is best-effort: if a foreign-key
-                // reference still holds it (e.g. an identity snapshot / history row),
-                // the delete throws ConstraintViolationException. That must NOT fail
-                // the correlation. Log it, roll back the failed delete so the session
-                // is clean for the audit/refresh that follow, and leave the empty
-                // dummy for the OOTB Prune Identity Cubes task to reap.
+                // The account is linked and committed. Deleting the dummy is optional:
+                // a foreign key (such as an identity snapshot) can block it. In that
+                // case undo the delete and leave the dummy for the Prune Identity
+                // Cubes task.
                 try {
                     dummyIdentity = ctx.getObjectByName(Identity.class, dummyName);
                     if (dummyIdentity != null && Boolean.FALSE.equals(dummyIdentity.isCorrelated())) {
@@ -903,58 +793,45 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                         remainingQo.addFilter(Filter.eq("identity.name", dummyName));
                         int remaining = ctx.countObjects(Link.class, remainingQo);
                         if (remaining == 0 && isSafeToDeleteDummy(ctx, dummyName)) {
-                            log.info("OrphanCorrelatorResource: deleting empty dummy [" + dummyName + "].");
+                            log.info("OrphanCorrelatorResource: deleting empty dummy [" + forLog(dummyName) + "].");
                             ctx.removeObject(dummyIdentity);
                             ctx.commitTransaction();
                             dummyDeleted = true;
                         } else if (remaining == 0) {
-                            log.warn("OrphanCorrelatorResource: dummy [" + dummyName
+                            log.warn("OrphanCorrelatorResource: dummy [" + forLog(dummyName)
                                     + "] has 0 links but owns other relationships (manager, workitems). Skipping deletion.");
                         }
                     }
                 } catch (Exception dummyEx) {
-                    log.warn("OrphanCorrelatorResource: dummy cleanup failed for [" + dummyName
+                    log.warn("OrphanCorrelatorResource: dummy cleanup failed for [" + forLog(dummyName)
                             + "] (correlation already succeeded; leaving the empty dummy for Prune Identity Cubes). "
-                            + dummyEx.getMessage());
+                            + forLog(dummyEx.getMessage()));
                     try { ctx.rollbackTransaction(); } catch (Exception ignore) {}
                     dummyDeleted = false;
                 }
             }
 
-
-            // The score persisted to the audit trail is the SERVER-computed value
-            // (authoritative). The client-asserted score/justification is retained
-            // only as a clearly-labelled "operator-asserted" note for transparency.
-            String recordedScore = (serverScore != null) ? serverScore
-                                   : (scoreStr != null ? scoreStr : "");
-
+            // Only the server's score is recorded as the score. Text sent by the
+            // client is kept, but labelled as the operator's own.
             StringBuilder nb = new StringBuilder();
             if (dummyName != null) {
                 nb.append("Re-pointed from dummy [").append(dummyName).append("]")
-                  .append(dummyDeleted ? " (dummy deleted)" : " (dummy kept)");
+                  .append(dummyDeleted ? " (dummy deleted). " : " (dummy kept). ");
             }
-            if (verified != null) {
-                if (nb.length() > 0) { nb.append(". "); }
-                nb.append("Verified score ").append(serverScore).append("/100");
-                if (!Util.isNullOrEmpty(serverReasons)) { nb.append(": ").append(serverReasons); }
-            } else {
-                if (nb.length() > 0) { nb.append(". "); }
-                nb.append("Server-side score verification unavailable - recorded operator-asserted value");
-            }
+            nb.append("Verified score ").append(serverScore).append("/100");
+            if (!Util.isNullOrEmpty(serverReasons)) { nb.append(": ").append(serverReasons); }
             if (!Util.isNullOrEmpty(matchDetail)) {
-                if (nb.length() > 0) { nb.append(". "); }
-                nb.append("Operator-asserted: ").append(matchDetail);
+                nb.append(". Operator-asserted: ").append(matchDetail);
             }
-            String auditNotes = (nb.length() > 0) ? nb.toString() : null;
+            String auditNotes = nb.toString();
 
             r.put("status",       "success");
             r.put("dummyName",    dummyName);
             r.put("dummyDeleted", Boolean.valueOf(dummyDeleted));
-            if (serverScore != null) { r.put("verifiedScore", serverScore); }
+            r.put("verifiedScore", serverScore);
 
-            // Flag a material divergence between the asserted and verified score so
-            // it surfaces to the operator, not just inside the audit note.
-            if (serverScore != null && !Util.isNullOrEmpty(scoreStr)) {
+            // Tell the operator if the score they saw is well off the verified one.
+            if (!Util.isNullOrEmpty(scoreStr)) {
                 try {
                     int diff = Math.abs(Integer.parseInt(scoreStr.trim()) - verified.score);
                     if (diff >= 10) {
@@ -962,29 +839,22 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                                 + ") differs from server-verified score (" + serverScore
                                 + "). The verified score was recorded.");
                     }
-                } catch (NumberFormatException ignore) { /* asserted score not numeric */ }
+                } catch (NumberFormatException ignore) { /* the client sent something that is not a number */ }
             }
 
-            // Native IIQ AuditEvent - the single audit trail (shows in Audit
-            // Search, works on any DB, no custom table or DDL required).
+            // Shows up in Audit Search. No custom table is needed.
             auditEvent(ctx, "OrphanCorrelate", nativeIdentity, appName,
-                    identityName, recordedScore, adminUser, auditNotes);
+                    identityName, serverScore, adminUser, auditNotes);
 
-            // NOTE: the plugin intentionally does NOT recompute the identity cube here.
-            // The account (Link) is attached immediately; the rolled-up identity-level
-            // entitlement records, detected roles and risk are recomputed by IIQ's
-            // scheduled Identity Refresh on its next cycle - the same timing IIQ uses
-            // for accounts that correlate during normal aggregation. This avoids the
-            // best-effort in-request refresh (and its lazy-init session issues).
-            // Ensure a regular Identity Refresh task is scheduled in the environment.
+            // Entitlements, detected roles and risk are rolled up by the next scheduled
+            // Identity Refresh, as for any account that correlates in aggregation.
             return r;
 
         } catch (Exception ex) {
-            // M1: log the real cause server-side; return a generic message so raw
-            // exception text (Hibernate/JDBC internals, object names) never reaches
-            // the client.
+            // Full detail goes to the log. The client gets a generic message, because
+            // exception text can contain database internals.
             log.error("OrphanCorrelatorResource: correlateOne() error for [" + forLog(nativeIdentity)
-                      + "]. Error: " + ex.getMessage(), ex);
+                      + "]. Error: " + forLog(ex.getMessage()), ex);
             r.put("status", "error");
             r.put("error", "Correlation failed due to an internal error. Check server logs for details.");
             return r;
@@ -998,23 +868,19 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Returns true only if the dummy identity has no other live relationships
-     * that would be orphaned by deleting it. Checks: manager-of-others, open
-     * WorkItems it owns, and open WorkItems where it is the requester.
+     * False if deleting the dummy would leave something behind: identities it
+     * manages, or work items it owns or requested.
      */
     private boolean isSafeToDeleteDummy(SailPointContext ctx, String dummyName)
             throws GeneralException {
-        // Is this identity a manager of any other identity?
         QueryOptions mgrQo = new QueryOptions();
         mgrQo.addFilter(Filter.eq("manager.name", dummyName));
         if (ctx.countObjects(Identity.class, mgrQo) > 0) { return false; }
 
-        // Does it own any open WorkItems?
         QueryOptions wiOwnerQo = new QueryOptions();
         wiOwnerQo.addFilter(Filter.eq("owner.name", dummyName));
         if (ctx.countObjects(WorkItem.class, wiOwnerQo) > 0) { return false; }
 
-        // Is it the requester on any open WorkItems?
         QueryOptions wiReqQo = new QueryOptions();
         wiReqQo.addFilter(Filter.eq("requester.name", dummyName));
         if (ctx.countObjects(WorkItem.class, wiReqQo) > 0) { return false; }
@@ -1023,97 +889,14 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Who will actually own the approval work item, and whether that is a real
-     * line manager or an escalation fallback.
-     */
-    private static class ApprovalOwner {
-        String name;      // Identity/workgroup name the work item lands on
-        String display;   // human-readable, shown in the UI banner
-        String kind;      // "manager" | "workgroup" | "spadmin"
-        String warning;   // non-null when kind != "manager"
-    }
-
-    /**
-     * Mirror of the owner script in Workflow-OrphanCorrelationApproval's
-     * "Manager Approval" step, so the REST preview and the UI banner state the
-     * SAME owner the workflow will actually pick.
-     *
-     * Order (identical to the workflow): walk up to 2 manager levels, skipping
-     * any manager who is inactive or who is the requester (no self-approval);
-     * then the configured fallback approver workgroup; then spadmin if that
-     * workgroup does not exist (fail closed).
-     *
-     * Keep this in step with the workflow script if either side changes.
-     */
-    private ApprovalOwner resolveApprovalOwner(SailPointContext ctx, Identity matched,
-                                               String requester) {
-        ApprovalOwner o = new ApprovalOwner();
-
-        try {
-            Identity mgr = (matched != null) ? matched.getManager() : null;
-            int level = 0;
-            while (mgr != null && level < 2) {
-                level++;
-                String mn = mgr.getName();
-                if (mgr.isInactive()) { mgr = mgr.getManager(); continue; }
-                if (mn != null && mn.equals(requester)) { mgr = mgr.getManager(); continue; }
-                o.name    = mn;
-                o.display = !Util.isNullOrEmpty(mgr.getDisplayName()) ? mgr.getDisplayName() : mn;
-                o.kind    = "manager";
-                return o;
-            }
-        } catch (Exception ex) {
-            log.warn("OrphanCorrelatorResource: manager resolution failed for ["
-                    + ((matched != null) ? matched.getName() : "?") + "]; using fallback. "
-                    + ex.getMessage());
-        }
-
-        // No usable manager - the workflow routes to the fallback approver workgroup.
-        boolean groupExists = false;
-        try {
-            groupExists = (ctx.getObjectByName(Identity.class, FALLBACK_APPROVER_GROUP) != null);
-        } catch (Exception ignore) { /* treat as missing */ }
-
-        if (groupExists) {
-            o.name    = FALLBACK_APPROVER_GROUP;
-            o.display = FALLBACK_APPROVER_GROUP + " (approver workgroup)";
-            o.kind    = "workgroup";
-            o.warning = "The matched identity has no active line manager who can approve this"
-                      + " request, so it was routed to the " + FALLBACK_APPROVER_GROUP
-                      + " workgroup. If that workgroup has no members, the approval will sit"
-                      + " unactioned - add members under Setup > Groups > Workgroups.";
-        } else {
-            o.name    = "spadmin";
-            o.display = "spadmin (system administrator)";
-            o.kind    = "spadmin";
-            o.warning = "The matched identity has no active line manager AND the "
-                      + FALLBACK_APPROVER_GROUP + " workgroup does not exist, so the approval"
-                      + " failed closed to spadmin. Import Workgroup-ServiceAccountApprovers.xml"
-                      + " and add members so approvals reach the right reviewers.";
-            log.warn("OrphanCorrelatorResource: fallback approver workgroup ["
-                    + FALLBACK_APPROVER_GROUP + "] is missing - approvals without a resolvable"
-                    + " manager will fail closed to spadmin.");
-        }
-        return o;
-    }
-
-    /**
-     * Strip CR/LF (and other control characters) from a value before it is
-     * written to the log.
-     *
-     * SECURITY (SailPoint review): these values arrive straight off an HTTP
-     * request body. Logging them verbatim lets a caller inject newlines and
-     * forge additional log lines (log-injection / log-forging). Truncated too,
-     * so an oversized field cannot flood sailpoint.log.
+     * Clean a value for the log. Request and account data can contain line breaks,
+     * which would let a caller forge log lines.
      */
     private String forLog(String s) {
-        if (s == null) { return "null"; }
-        String clean = s.replaceAll("[\\p{Cntrl}]", "_");
-        if (clean.length() > 128) { clean = clean.substring(0, 128) + "...(truncated)"; }
-        return clean;
+        return ApprovalGuard.clean(s);
     }
 
-    /** Resolve the acting admin user for audit/launcher purposes. */
+    /** Name of the user making the request, or null if unknown. */
     private String resolveAdminUser(SailPointContext ctx) {
         String adminUser;
         try {
@@ -1122,13 +905,13 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         } catch (Exception ex) {
             adminUser = ctx.getUserName();
         }
-        if (Util.isNullOrEmpty(adminUser)) { adminUser = "spadmin"; }
-        return adminUser;
+        // No default: the approval checks refuse an unknown requester.
+        return Util.isNullOrEmpty(adminUser) ? null : adminUser;
     }
 
     // =========================================================================
     // POST /orphan/request-approval
-    // Launches the Workflow-OrphanCorrelationApproval workflow.
+    // Asks for approval through Workflow-OrphanCorrelationApproval.
     // =========================================================================
     @POST
     @Path("request-approval")
@@ -1147,12 +930,10 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         String nativeIdentity = body.get("nativeIdentity");
         String appName        = body.get("applicationName");
         String identityName   = body.get("identityName");
-        String strategy       = body.get("strategy");
-        String scoreStr       = body.get("score");
-        String matchDetail    = body.get("matchDetail");
         String approvalTarget = body.get("approvalTarget");
+        String overrideReason = body.get("overrideReason");
 
-        // SECURITY (SailPoint review): validate before logging - see correlate().
+        // Validate before logging, as in correlate().
         if (Util.isNullOrEmpty(nativeIdentity) || Util.isNullOrEmpty(appName)
                 || Util.isNullOrEmpty(identityName)) {
             log.warn("OrphanCorrelatorResource: requestApproval() rejected - missing required fields.");
@@ -1169,10 +950,15 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         try {
             SailPointContext ctx = getContext();
             Map<String, Object> r = requestApprovalOne(ctx, nativeIdentity, appName,
-                    identityName, strategy, scoreStr, matchDetail, resolveAdminUser(ctx), approvalTarget);
+                    identityName, resolveAdminUser(ctx), approvalTarget, overrideReason);
             String st = (String) r.get("status");
             if ("conflict".equals(st)) {
                 return Response.status(Response.Status.CONFLICT).entity(r)
+                        .type(MediaType.APPLICATION_JSON).build();
+            }
+            if (Boolean.TRUE.equals(r.get("belowThreshold")) && "error".equals(st)) {
+                // 400 with the details, so the UI can ask for a reason.
+                return Response.status(Response.Status.BAD_REQUEST).entity(r)
                         .type(MediaType.APPLICATION_JSON).build();
             }
             if ("error".equals(st)) {
@@ -1187,8 +973,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
     // =========================================================================
     // POST /orphan/request-approval-bulk
-    // Sends multiple matched accounts for manager approval in one request.
-    // Each item launches its own approval workflow (to that identity's manager).
+    // Starts one approval workflow per item.
     // =========================================================================
     @POST
     @Path("request-approval-bulk")
@@ -1204,8 +989,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         if (items == null || items.isEmpty()) {
             return jsonError(Response.Status.BAD_REQUEST, "No items supplied for bulk approval.");
         }
-        // Lower cap than bulk-correlate: each item launches a workflow (heavier
-        // than a link re-point), so a synchronous request must stay bounded.
+        // Lower than for bulk correlate, because launching a workflow takes longer.
         int MAX_BULK_APPROVAL = 50;
         if (items.size() > MAX_BULK_APPROVAL) {
             return jsonError(Response.Status.BAD_REQUEST, "Bulk approval exceeds the maximum of "
@@ -1219,7 +1003,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             int ok = 0, failed = 0;
             List<Map<String, Object>> results = new ArrayList<Map<String, Object>>();
             for (Map<String, String> it : items) {
-                // A null/malformed element must not abort the rest of the batch.
+                // Report a malformed item as failed and carry on.
                 if (it == null) {
                     Map<String, Object> r = new HashMap<String, Object>();
                     r.put("status", "error");
@@ -1230,8 +1014,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
                 }
                 Map<String, Object> r = requestApprovalOne(ctx,
                         it.get("nativeIdentity"), it.get("applicationName"),
-                        it.get("identityName"), it.get("strategy"),
-                        it.get("score"), it.get("matchDetail"), adminUser, it.get("approvalTarget"));
+                        it.get("identityName"), adminUser, it.get("approvalTarget"),
+                        it.get("overrideReason"));
                 if ("approval_requested".equals(r.get("status"))) { ok++; } else { failed++; }
                 results.add(r);
             }
@@ -1249,121 +1033,80 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Launch one manager-approval workflow. Returns a status map; never throws.
-     * status = "approval_requested" | "conflict" (already pending) | "error".
-     * Shared by the single and bulk request-approval endpoints.
+     * Launch one approval workflow. Used by the single and bulk endpoints.
+     * Returns a status map and never throws. status is "approval_requested",
+     * "conflict" (already pending) or "error".
+     *
+     * The client's own score, explanation and strategy are ignored. What the
+     * approver sees is computed here.
      */
     private Map<String, Object> requestApprovalOne(SailPointContext ctx, String nativeIdentity,
-            String appName, String identityName, String strategy, String scoreStr,
-            String matchDetail, String adminUser, String approvalTarget) {
+            String appName, String identityName, String adminUser, String approvalTarget,
+            String overrideReason) {
         Map<String, Object> r = new HashMap<String, Object>();
         r.put("nativeIdentity", nativeIdentity);
         r.put("identityName",   identityName);
+        boolean launchAudited = false;
         try {
-            if (Util.isNullOrEmpty(nativeIdentity) || Util.isNullOrEmpty(appName)
-                    || Util.isNullOrEmpty(identityName)) {
-                r.put("status", "error");
-                r.put("error", "nativeIdentity, applicationName and identityName are required");
-                return r;
+            String safeTarget = "manager";
+            if ("identity".equals(approvalTarget) || "both".equals(approvalTarget)) {
+                safeTarget = approvalTarget;
             }
 
-            // L1: mirror the direct-correlate guards so a hand-crafted REST call to
-            // request-approval can't bypass them. Refuse authoritative applications
-            // and require the target to be a real (correlated) identity.
-            Application reqApp = ctx.getObjectByName(Application.class, appName);
-            boolean reqAuthoritative = (reqApp != null) && reqApp.isAuthoritative();
-            if (reqApp != null) { try { ctx.decache(reqApp); } catch (Exception ignore) {} }
-            if (reqAuthoritative) {
-                r.put("status", "error");
-                r.put("error", "Cannot request approval on authoritative application [" + appName + "].");
-                return r;
+            // The workflow repeats these checks before it links.
+            ApprovalGuard.Check check = ApprovalGuard.check(engine, ctx, nativeIdentity, appName,
+                    identityName, adminUser, overrideReason);
+            if (check.problem != null) {
+                if (check.belowThreshold) {
+                    r.put("belowThreshold", Boolean.TRUE);
+                    r.put("verifiedScore",  String.valueOf(check.match.score));
+                    r.put("matchThreshold", Integer.valueOf(check.threshold));
+                }
+                return refuseApproval(r, nativeIdentity, identityName, adminUser, check.problem);
             }
 
-            // Block self-approval on the identity path: if the confirmation work
-            // item would be owned by the requesting admin's own identity, the
-            // requester would be approving their own request.
-            if (("identity".equals(approvalTarget) || "both".equals(approvalTarget))
-                    && identityName.equals(adminUser)) {
-                log.warn("OrphanCorrelatorResource: self-approval blocked - requester [" + forLog(adminUser)
-                         + "] attempted to send an ownership confirmation to their own identity ["
-                         + forLog(identityName) + "].");
-                r.put("status", "error");
-                r.put("error", "You cannot send an ownership confirmation to your own identity. "
+            // Use the names stored in IIQ, which may differ in case from the request.
+            Identity target   = check.target;
+            String account    = check.link.getNativeIdentity();
+            String targetName = target.getName();
+            String matchedDisplay = Util.isNullOrEmpty(target.getDisplayName())
+                    ? targetName : target.getDisplayName();
+
+            if (!"manager".equals(safeTarget) && ApprovalGuard.sameName(targetName, adminUser)) {
+                return refuseApproval(r, account, targetName, adminUser,
+                        "You cannot send an ownership confirmation to your own identity. "
                         + "Choose 'Manager only' or have another administrator submit the request.");
-                return r;
             }
 
-            Identity matchedId = ctx.getObjectByName(Identity.class, identityName);
-            if (matchedId == null) {
-                r.put("status", "error"); r.put("error", "Identity not found: " + identityName); return r;
+            Workflow wf = ctx.getObjectByName(Workflow.class, "Workflow-OrphanCorrelationApproval");
+            if (wf == null) {
+                r.put("status", "error"); r.put("error", "Approval workflow not installed. Re-import plugin."); return r;
             }
-            if (!Boolean.TRUE.equals(matchedId.isCorrelated())) {
-                r.put("status", "error");
-                r.put("error", "Target identity [" + identityName + "] is not correlated.");
-                return r;
+
+            // Refuse now if the only possible approver is the requester.
+            ApprovalGuard.Owner owner = null;
+            if (!"identity".equals(safeTarget)) {
+                String group = fallbackApproverGroup(wf);
+                owner = ApprovalGuard.resolveOwner(ctx, target, adminUser, group);
+                if (owner == null) {
+                    return refuseApproval(r, account, targetName, adminUser,
+                            "Nobody else can approve this request, and you cannot approve your own."
+                            + " Add someone else to the " + group + " workgroup, and make sure you"
+                            + " are not a member of it. Or ask another administrator to send the"
+                            + " request.");
+                }
             }
-            // SECURITY (SailPoint review, "must change"): the previous code claimed
-            // the REQUESTER would own the work item when the matched identity has no
-            // manager. That was never true - Workflow-OrphanCorrelationApproval routes
-            // an unresolvable manager to the ServiceAccount-Approvers workgroup, and
-            // fails closed to spadmin if that workgroup is missing. The UI banner
-            // repeated the false owner, so an admin was told the item was theirs when
-            // it had actually gone to a workgroup they may not even belong to.
-            //
-            // resolveApprovalOwner() mirrors the workflow's owner script exactly
-            // (2-level manager walk, skip inactive, skip the requester, then fallback
-            // workgroup, then spadmin) so what the screen says matches what happens.
-            ApprovalOwner owner = resolveApprovalOwner(ctx, matchedId, adminUser);
-            String managerName    = owner.name;
-            String managerDisplay = owner.display;
-            String matchedDisplay = matchedId.getDisplayName();
+            String ownerName    = (owner != null) ? owner.name : targetName;
+            String ownerDisplay = (owner != null) ? owner.display : matchedDisplay;
 
-            // C1: re-derive the score SERVER-SIDE here too, so the value that flows
-            // into the workflow (orcScore) and the audit trail is the engine's, not
-            // the client's. Best-effort: if the link is gone or scoring throws, fall
-            // back to the asserted value (recorded as such downstream).
-            Link orphanLink = findLink(ctx, nativeIdentity, appName);
-            ScoreCard verified   = recomputeScore(ctx, orphanLink, matchedId);
-            String    serverScore   = (verified != null) ? String.valueOf(verified.score)
-                                       : (scoreStr != null ? scoreStr : "");
-            String    serverReasons = (verified != null) ? joinCsv(verified.reasons) : null;
-            // BUG FIX: serverReasons was computed above but never used - orcMatchDetail
-            // was built from the raw client-supplied `matchDetail` text instead, so the
-            // approval email's "Why" explanation could describe a completely different
-            // score than the "Score" value next to it (both should come from `verified`,
-            // the same re-derived ScoreCard - lab-observed: Score 15/100 next to a Why
-            // that read "Best score 58/100 ..."). Build the explanation from the SAME
-            // verified score/reasons used for orcScore; fall back to the client-asserted
-            // text only when server verification itself failed (verified == null).
-            String verifiedMatchDetail = (verified != null)
-                    ? ((serverReasons != null && serverReasons.length() > 0)
-                        ? ("Best score " + verified.score + "/100: " + serverReasons)
-                        : ("Best score " + verified.score + "/100."))
-                    : matchDetail;
-            if (orphanLink != null) { try { ctx.decache(orphanLink); } catch (Exception ignore) {} }
-            try { ctx.decache(matchedId); } catch (Exception ignore) {}
+            try { ctx.decache(check.link); } catch (Exception ignore) {}
+            try { ctx.decache(target); }     catch (Exception ignore) {}
 
-            // Duplicate guard: skip if an open approval already exists.
-            //
-            // SECURITY (SailPoint review): '%' and '_' are LIKE wildcards, and
-            // Filter.MatchMode only appends the trailing wildcard - per the IIQ
-            // javadoc, MatchMode.toMatchString(value, wildcard) does NOT escape
-            // wildcards already inside the value. So the old pattern, built from the
-            // raw account name, made "svc_backup" also match "svcXbackup" and a name
-            // containing '%' match almost everything - a false "approval already
-            // pending" that blocked a legitimate request.
-            //
-            // We deliberately do NOT solve this by backslash-escaping the name: the
-            // escape character honoured by a bare LIKE is not portable across the
-            // databases IIQ supports, and on one that does not treat '\' as an escape
-            // the pattern would match literally, return ZERO rows, and silently MISS
-            // a real duplicate - a worse failure than the false positive.
-            //
-            // Instead the account name is kept out of the pattern entirely. The LIKE
-            // uses only the constant CASE_PREFIX (no wildcard characters in it) to
-            // narrow to orphan-correlation cases, and the exact per-account match is
-            // done in Java below. Same approach scan() already uses.
-            String casePrefixForAccount = CASE_PREFIX + nativeIdentity + " -> ";
+            // Refuse if an approval is already open for this account. '%' and '_'
+            // in an account name are LIKE wildcards, and no escape character works
+            // on every database IIQ supports. So the query uses only the constant
+            // prefix and the account name is compared in Java.
+            String casePrefixForAccount = CASE_PREFIX + account + " -> ";
             QueryOptions existQo = new QueryOptions();
             existQo.addFilter(Filter.like("name", CASE_PREFIX, Filter.MatchMode.START));
 
@@ -1386,424 +1129,133 @@ public class OrphanCorrelatorResource extends BasePluginResource {
 
             if (duplicatePending) {
                 r.put("status", "conflict");
-                r.put("error", "An approval is already pending for account [" + nativeIdentity
+                r.put("error", "An approval is already pending for account [" + account
                         + "]. Check the approver's Approvals inbox.");
                 return r;
             }
 
-            Workflow wf = ctx.getObjectByName(Workflow.class, "Workflow-OrphanCorrelationApproval");
-            if (wf == null) {
-                r.put("status", "error"); r.put("error", "Approval workflow not installed. Re-import plugin."); return r;
+            String serverScore  = String.valueOf(check.match.score);
+            String matchDetail  = Util.isNullOrEmpty(check.match.reasons)
+                    ? "Best score " + serverScore + "/100."
+                    : "Best score " + serverScore + "/100: " + check.match.reasons;
+
+            // Audited before the launch, so the verified score is on record even if
+            // the launch fails.
+            // The reason comes first so that it is never the part that gets cut.
+            String notes = (check.overrideReason == null)
+                    ? "Approval requested. " + matchDetail
+                    : "Approval requested below the threshold of " + check.threshold
+                      + ". Override reason: " + check.overrideReason + ". " + matchDetail;
+            launchAudited = auditEvent(ctx, "OrphanApprovalRequested", account, appName,
+                    targetName, serverScore, adminUser, notes);
+            if (check.overrideReason != null && !launchAudited) {
+                return refuseApproval(r, account, targetName, adminUser,
+                        "The override could not be written to the audit log, so the request was refused.");
             }
 
             Map<String, Object> launchArgs = new HashMap<String, Object>();
-            launchArgs.put("orcNativeIdentity",   nativeIdentity);
+            launchArgs.put("orcNativeIdentity",   account);
             launchArgs.put("orcApplicationName",  appName);
-            launchArgs.put("orcIdentityName",     identityName);
+            launchArgs.put("orcIdentityName",     targetName);
             launchArgs.put("orcIdentityDisplay",  matchedDisplay);
-            launchArgs.put("orcStrategy",         strategy);
+            launchArgs.put("orcStrategy",         MatchResult.STRATEGY_SCORED);
             launchArgs.put("orcScore",            serverScore);
-            launchArgs.put("orcMatchDetail",      verifiedMatchDetail != null ? verifiedMatchDetail : "");
+            launchArgs.put("orcMatchDetail",      matchDetail);
             launchArgs.put("orcRequestedBy",      adminUser);
-            String safeTarget = "manager";
-            if ("identity".equals(approvalTarget) || "both".equals(approvalTarget)) {
-                safeTarget = approvalTarget;
-            }
-            launchArgs.put("orcApprovalTarget",  safeTarget);
+            launchArgs.put("orcApprovalTarget",   safeTarget);
+            launchArgs.put("orcOverrideReason",   check.overrideReason);
 
             WorkflowLaunch wfLaunch = new WorkflowLaunch();
             wfLaunch.setWorkflowName(wf.getName());
             wfLaunch.setWorkflowRef(wf.getName());
-            wfLaunch.setCaseName(CASE_PREFIX + nativeIdentity + " -> " + matchedDisplay);
+            wfLaunch.setCaseName(CASE_PREFIX + account + " -> " + matchedDisplay);
             wfLaunch.setLauncher(adminUser);
             wfLaunch.setVariables(launchArgs);
 
             Workflower workflower = new Workflower(ctx);
             WorkflowLaunch result = workflower.launch(wfLaunch);
             if (result != null && "Failed".equalsIgnoreCase(result.getStatus())) {
-                r.put("status", "error"); r.put("error", "Workflow launch failed - check IIQ logs."); return r;
+                auditEvent(ctx, "OrphanApprovalLaunchFailed", account, appName,
+                        targetName, serverScore, adminUser, "Workflow launch failed.");
+                r.put("status", "error"); r.put("error", "The approval workflow could not be started. Check the IIQ logs."); return r;
             }
             String taskResultId = (result != null && result.getTaskResult() != null)
                                   ? result.getTaskResult().getId() : null;
 
-            // Native IIQ AuditEvent for the approval request (verified score).
-            String reqNotes = (verified != null)
-                    ? ("Approval requested. Verified score " + serverScore + "/100"
-                       + (Util.isNullOrEmpty(serverReasons) ? "" : ": " + serverReasons))
-                    : "Approval requested. Server-side score verification unavailable - recorded operator-asserted value"
-                      + (Util.isNullOrEmpty(matchDetail) ? "" : ". Operator-asserted: " + matchDetail);
-            auditEvent(ctx, "OrphanApprovalRequested", nativeIdentity, appName,
-                    identityName, serverScore, adminUser, reqNotes);
-
-            log.info("OrphanCorrelatorResource: approval launched for [" + forLog(nativeIdentity)
-                     + "]. Owner=[" + managerName + "] ownerKind=[" + owner.kind
-                     + "] TaskResult=[" + taskResultId + "]");
-            r.put("status",        "approval_requested");
+            log.info("OrphanCorrelatorResource: approval launched for [" + forLog(account)
+                     + "]. Owner=[" + forLog(ownerName) + "] TaskResult=[" + taskResultId + "]");
+            r.put("status",         "approval_requested");
             r.put("approvalTarget", safeTarget);
-            r.put("managerName",   managerName);
-            r.put("managerDisplay", managerDisplay);
-            // Lets the UI warn honestly when the approval did NOT reach a line
-            // manager. "workgroup" = fallback approver group; "spadmin" = the
-            // workgroup was missing and the workflow failed closed to the system
-            // administrator, which an operator must be told about explicitly.
-            r.put("approvalOwnerKind", owner.kind);
-            if (!"manager".equals(owner.kind)) {
-                r.put("approvalOwnerWarning", owner.warning);
+            r.put("managerName",    ownerName);
+            r.put("managerDisplay", ownerDisplay);
+            // Lets the UI say when the approval did not go to a line manager.
+            if (owner != null) {
+                r.put("approvalOwnerKind", owner.kind);
+                if (!"manager".equals(owner.kind)) {
+                    r.put("approvalOwnerWarning", ownerWarning(owner, fallbackApproverGroup(wf)));
+                }
             }
             r.put("taskResultId",  taskResultId);
+            List<String> approvers = new ArrayList<String>();
+            if (!"manager".equals(safeTarget)) { approvers.add(targetName); }
+            if (owner != null)                 { approvers.add(owner.name); }
+            r.put("emailWarning", emailWarning(ctx, approvers, adminUser));
             return r;
         } catch (Exception ex) {
-            // M1: generic client message; full detail to the server log only.
             log.error("OrphanCorrelatorResource: requestApprovalOne() error for [" + forLog(nativeIdentity)
-                      + "]. " + ex.getMessage(), ex);
+                      + "]. " + forLog(ex.getMessage()), ex);
+            if (launchAudited) {
+                auditEvent(ctx, "OrphanApprovalLaunchFailed", nativeIdentity, appName,
+                        identityName, null, adminUser, "Workflow launch failed.");
+            }
             r.put("status", "error");
             r.put("error", "Approval request failed due to an internal error. Check server logs for details.");
             return r;
         }
     }
 
-    // =========================================================================
-    // WEIGHTED SCORING MATCH ENGINE (Compass-ready, available-field normalized)
-    //
-    // For each orphan account we build a logical profile from configurable
-    // account attributes, retrieve a BOUNDED candidate set of correlated
-    // identities via indexable queries, then score each candidate out of 100
-    // using available-field normalization (earned / availableWeight * 100) plus
-    // penalties. Fuzzy similarity (Jaro-Winkler / Levenshtein / token-set) is in
-    // StringMatch - IIQ ships none of it.
-    //
-    // Identity-side STRONG attributes (employeeId, department, company) are used
-    // ONLY when their attribute name is configured AND present on the identity;
-    // absent ones simply drop out of the denominator, so the plugin stays generic
-    // across AD, LDAP, JDBC, SCIM, etc. (no required extended attributes).
-    //
-    //   Signal weights : empID 30 | email/upn 25 | username 20 | displayName 15
-    //                    first+last 5 | organisation 5
-    //   Penalties      : empID conflict -40 | inactive -30 | service -25
-    //                    admin/privileged -20 | no strong identifier -10
-    //   Guardrails     : thin-evidence floor (no strong id AND availableWeight<40
-    //                    -> score capped at 79/LOW); ambiguity flagged when the
-    //                    winner clears the match threshold but the runner-up is
-    //                    within `gap`.
-    //
-    // This algorithm is implemented inline in scan() (bulk, all-candidates path)
-    // and in recomputeScore() below (single-identity re-verification path). There
-    // is no third, general-purpose entry point - a previous single-orphan helper
-    // (runFuzzyMatch()) duplicated this same logic but was never called from
-    // anywhere in the codebase and has been removed to avoid the two
-    // implementations silently drifting apart.
-    // =========================================================================
-
-    /**
-     * Re-derive the match score for ONE specific identity against an orphan link,
-     * server-side, mirroring the profile-building and scoring used by scan().
-     * Used at correlate time so the audit record reflects the engine's own score
-     * rather than a value asserted by the client (council finding C1). Returns
-     * null only if scoring throws - the caller then falls back to the asserted
-     * value and records that the verification was unavailable.
-     */
-    private ScoreCard recomputeScore(SailPointContext ctx, Link orphan, Identity target) {
-        try {
-            if (orphan == null || target == null) { return null; }
-            String nativeId = orphan.getNativeIdentity();
-            String dn = firstNonEmpty(attr(orphan, "distinguishedName"), nativeId);
-
-            String acctEmail   = firstAccountValue(orphan, setting(SETTING_EMAIL_ATTRS,   DEF_EMAIL_ATTRS));
-            String acctUpn     = firstAccountValue(orphan, setting(SETTING_UPN_ATTRS,     DEF_UPN_ATTRS));
-            String acctLogin   = firstAccountValue(orphan, setting(SETTING_LOGIN_ATTRS,   DEF_LOGIN_ATTRS));
-            if (Util.isNullOrEmpty(acctLogin)) { acctLogin = cnFromDn(dn); }
-            String acctFirst   = firstAccountValue(orphan, setting(SETTING_FIRST_ATTRS,   DEF_FIRST_ATTRS));
-            String acctLast    = firstAccountValue(orphan, setting(SETTING_LAST_ATTRS,    DEF_LAST_ATTRS));
-            String acctDisplay = firstAccountValue(orphan, setting(SETTING_DISPLAY_ATTRS, DEF_DISPLAY_ATTRS));
-            String acctEmpId   = firstAccountValue(orphan, setting(SETTING_EMPID_ATTRS,   DEF_EMPID_ATTRS));
-            String acctDept    = firstAccountValue(orphan, setting(SETTING_DEPT_ATTRS,    DEF_DEPT_ATTRS));
-            String acctCompany = firstAccountValue(orphan, setting(SETTING_COMPANY_ATTRS, DEF_COMPANY_ATTRS));
-            String acctManager = firstAccountValue(orphan, setting(SETTING_MANAGER_ATTRS, DEF_MANAGER_ATTRS));
-
-            String svcKey = firstNonEmpty(acctLogin, nativeId);
-            boolean isService = looksLikeServiceAccount(svcKey);
-            boolean isAdmin   = looksLikeAdminAccount(svcKey);
-            boolean isTest    = looksLikeTestAccount(svcKey);
-
-            String idEmpAttr  = trimToNull(getSettingString(SETTING_ID_EMPID_ATTR));
-            String idDeptAttr = trimToNull(getSettingString(SETTING_ID_DEPT_ATTR));
-            String idCompAttr = trimToNull(getSettingString(SETTING_ID_COMPANY_ATTR));
-
-            return scoreCandidate(target, acctEmail, acctUpn, acctLogin, acctDisplay,
-                    acctFirst, acctLast, acctEmpId, acctDept, acctCompany, acctManager,
-                    idEmpAttr, idDeptAttr, idCompAttr, isService, isAdmin, isTest);
-        } catch (Exception ex) {
-            log.warn("OrphanCorrelatorResource: server-side score recompute failed for ["
-                    + (orphan != null ? orphan.getNativeIdentity() : "?") + "]. " + ex.getMessage());
-            return null;
-        }
+    private Map<String, Object> refuseApproval(Map<String, Object> r, String account,
+            String identityName, String adminUser, String why) {
+        log.warn("OrphanCorrelatorResource: approval request refused. requester=[" + forLog(adminUser)
+                 + "] account=[" + forLog(account) + "] identity=[" + forLog(identityName)
+                 + "] reason=[" + forLog(why) + "]");
+        r.put("status", "error");
+        r.put("error", why);
+        return r;
     }
 
-    // ----------------------- scoring ----------------------------------------
-
-    /** Per-candidate scoring outcome. */
-    private static class ScoreCard {
-        String id, name, displayName, email;
-        int score;
-        boolean cappedByFloor;
-        boolean inactive;   // matched identity is inactive (flag, not a score penalty)
-        List<String> reasons = new ArrayList<String>();
-    }
-
-    private ScoreCard scoreCandidate(Identity id,
-            String acctEmail, String acctUpn, String acctLogin, String acctDisplay,
-            String acctFirst, String acctLast, String acctEmpId, String acctDept,
-            String acctCompany, String acctManager,
-            String idEmpAttr, String idDeptAttr, String idCompAttr,
-            boolean isService, boolean isAdmin, boolean isTest) {
-
-        ScoreCard sc = new ScoreCard();
-        sc.id          = id.getId();
-        sc.name        = id.getName();
-        sc.displayName = id.getDisplayName();
-        sc.email       = id.getEmail();
-
-        double earned = 0, available = 0, penalty = 0, usernameEarned = 0;
-        boolean strong = false;
-
-        // Employee ID (30) - exact first; formatting-tolerant second (leading
-        // zeros / separators stripped). The -40 conflict penalty applies ONLY
-        // when the digits-normalized values genuinely differ.
-        String idEmp = (idEmpAttr != null) ? idAttr(id, idEmpAttr) : null;
-        double empIdEarned = 0;
-        if (!Util.isNullOrEmpty(acctEmpId) && !Util.isNullOrEmpty(idEmp)) {
-            available += 30;
-            if (StringMatch.normId(acctEmpId).equals(StringMatch.normId(idEmp))) {
-                earned += 30; empIdEarned = 30; strong = true; sc.reasons.add("Employee ID exact match");
-            } else {
-                String digitsA = acctEmpId.replaceAll("[^0-9]", "").replaceFirst("^0+", "");
-                String digitsB = idEmp.replaceAll("[^0-9]", "").replaceFirst("^0+", "");
-                if (!digitsA.isEmpty() && digitsA.equals(digitsB)) {
-                    // Same number, different formatting ("00123" vs "EMP-123").
-                    earned += 25; empIdEarned = 25; strong = true;
-                    sc.reasons.add("Employee ID match (formatting differs)");
-                } else if (!digitsA.isEmpty() && !digitsB.isEmpty()) {
-                    penalty += 40; sc.reasons.add("Employee ID present but DIFFERENT (heavy penalty)");
+    /** The workflow's orcFallbackApproverGroup, so this class and the workflow agree. */
+    private String fallbackApproverGroup(Workflow wf) {
+        List<Workflow.Variable> vars = wf.getVariableDefinitions();
+        if (vars != null) {
+            for (Workflow.Variable v : vars) {
+                if ("orcFallbackApproverGroup".equals(v.getName())
+                        && !Util.isNullOrEmpty(v.getInitializer())) {
+                    String s = v.getInitializer().trim();
+                    return s.startsWith("string:") ? s.substring("string:".length()) : s;
                 }
-                // One side has no digits at all: neither a match nor a provable
-                // conflict - treat as neutral (no points, no penalty).
             }
         }
-
-        // Email / UPN (25)
-        String idEmail = id.getEmail();
-        double emailEarned = 0;
-        if ((!Util.isNullOrEmpty(acctEmail) || !Util.isNullOrEmpty(acctUpn)) && !Util.isNullOrEmpty(idEmail)) {
-            available += 25;
-            double e = emailScore(acctEmail, acctUpn, idEmail, sc);
-            earned += e;
-            emailEarned = e;
-            if (e >= 20) { strong = true; }
-        }
-
-        // Username (20)
-        String idName = id.getName();
-        if (!Util.isNullOrEmpty(acctLogin) && !Util.isNullOrEmpty(idName)) {
-            available += 20;
-            double u = usernameScore(acctLogin, idName, sc);
-            earned += u;
-            usernameEarned = u;
-            if (u >= 20) { strong = true; }
-        }
-
-        // Display name (15)
-        String idDisplay = id.getDisplayName();
-        double displayEarned = 0;
-        if (!Util.isNullOrEmpty(acctDisplay) && !Util.isNullOrEmpty(idDisplay)) {
-            available += 15;
-            displayEarned = displayScore(acctDisplay, idDisplay, id.getFirstname(), id.getLastname(), sc);
-            earned += displayEarned;
-        }
-
-        // First + last (5)
-        boolean acctHasName = !Util.isNullOrEmpty(acctFirst) || !Util.isNullOrEmpty(acctLast);
-        boolean idHasName   = !Util.isNullOrEmpty(id.getFirstname()) || !Util.isNullOrEmpty(id.getLastname());
-        double firstLastEarned = 0;
-        if (acctHasName && idHasName) {
-            available += 5;
-            firstLastEarned = firstLastScore(acctFirst, acctLast, id.getFirstname(), id.getLastname(), sc);
-            earned += firstLastEarned;
-        }
-
-        // Organisation (5) - supporting signal only
-        String idDept = (idDeptAttr != null) ? idAttr(id, idDeptAttr) : null;
-        String idComp = (idCompAttr != null) ? idAttr(id, idCompAttr) : null;
-        String idMgr  = (id.getManager() != null)
-                ? firstNonEmpty(id.getManager().getDisplayName(), id.getManager().getName(), id.getManager().getEmail())
-                : null;
-        // Each org field contributes to availableWeight ONLY when both sides have
-        // that specific field - so an account with a department isn't penalised
-        // because the identity only records a manager.
-        double orgEarned = 0;
-        if (!Util.isNullOrEmpty(acctManager) && !Util.isNullOrEmpty(idMgr)) {
-            available += 2;
-            if (StringMatch.normName(acctManager).equals(StringMatch.normName(idMgr))) {
-                earned += 2; orgEarned += 2; sc.reasons.add("Same manager");
-            }
-        }
-        if (!Util.isNullOrEmpty(acctDept) && !Util.isNullOrEmpty(idDept)) {
-            available += 2;
-            if (StringMatch.normName(acctDept).equals(StringMatch.normName(idDept))) {
-                earned += 2; orgEarned += 2; sc.reasons.add("Same department");
-            }
-        }
-        if (!Util.isNullOrEmpty(acctCompany) && !Util.isNullOrEmpty(idComp)) {
-            available += 1;
-            if (StringMatch.normName(acctCompany).equals(StringMatch.normName(idComp))) {
-                earned += 1; orgEarned += 1; sc.reasons.add("Same company");
-            }
-        }
-
-        // Inactive is a FLAG, not a penalty: the account may legitimately belong
-        // to a leaver, and that is precisely what the reviewer must see.
-        if (id.isInactive()) {
-            sc.inactive = true;
-            sc.reasons.add("Identity is inactive - likely a leaver's account");
-        }
-
-        // Penalties
-        if (isService) { penalty += 25; }
-        if (isAdmin)   { penalty += 20; }
-        if (isTest)    { penalty += 15; }   // lighter than service - a test account may map to a real person
-        if (!strong)   { penalty += 10; }
-
-        // Available-field normalization + clamp
-        double base = (available > 0) ? (earned / available * 100.0) : 0.0;
-        double finalScore = base - penalty;
-
-        // Thin-evidence floor: no strong identifier AND sparse signals -> cap
-        // just below the configured match threshold, so thin matches can never
-        // clear the auto-correlate bar regardless of how the threshold is tuned.
-        int thinCap = settingInt(SETTING_MATCH_THRESHOLD, 70) - 5;
-        if (thinCap < 0) { thinCap = 0; }
-        if (!strong && available < 40 && finalScore > thinCap) {
-            finalScore = thinCap; sc.cappedByFloor = true;
-        }
-        // Username-only match (decision 1c): an exact username is "strong" enough
-        // to skip the floor, but a normalized-username match with NOTHING else
-        // corroborating is too collision-prone for VERY_HIGH - cap it at HIGH (94).
-        // jsmith double-counting: when the email local-part IS the login (normalized
-        // equal), email and username are the SAME underlying string - they do not
-        // corroborate each other independently.
-        boolean emailIsLogin = !Util.isNullOrEmpty(acctLogin)
-                && StringMatch.normLogin(firstNonEmpty(acctEmail, acctUpn)).equals(StringMatch.normLogin(acctLogin))
-                && !StringMatch.normLogin(firstNonEmpty(acctEmail, acctUpn)).isEmpty();
-        double corroboratingEarned = earned - usernameEarned - (emailIsLogin ? emailEarned : 0.0);
-        boolean corroborated = corroboratingEarned > 0.0;
-        if (usernameEarned >= 20 && !corroborated && finalScore > 94) {
-            finalScore = 94;
-            sc.reasons.add("Username-only match - capped at HIGH (no corroborating signal)");
-        }
-
-        // Single-signal cap: if only ONE signal category earned points, the
-        // match rests on a single piece of evidence - cap below VERY_HIGH.
-        int signalCategories = 0;
-        if (empIdEarned     > 0) { signalCategories++; }
-        if (emailEarned     > 0) { signalCategories++; }
-        if (usernameEarned  > 0) { signalCategories++; }
-        if (displayEarned   > 0) { signalCategories++; }
-        if (firstLastEarned > 0) { signalCategories++; }
-        if (orgEarned       > 0) { signalCategories++; }
-        // Email-is-login means email + username are one signal for this count too.
-        if (emailIsLogin && emailEarned > 0 && usernameEarned > 0) { signalCategories--; }
-        if (signalCategories == 1 && finalScore > 94) {
-            finalScore = 94;
-            sc.reasons.add("Single-signal match - capped");
-        }
-
-        if (finalScore > 100) { finalScore = 100; }
-        if (finalScore < 0)   { finalScore = 0; }
-
-        sc.score = (int) Math.round(finalScore);
-        return sc;
+        return FALLBACK_APPROVER_GROUP;
     }
 
-    /** Email/UPN signal (max 25). */
-    private double emailScore(String acctEmail, String acctUpn, String idEmail, ScoreCard sc) {
-        String ie = idEmail.trim().toLowerCase();
-        if (!Util.isNullOrEmpty(acctEmail) && acctEmail.trim().toLowerCase().equals(ie)) {
-            sc.reasons.add("Email exact match"); return 25;
+    private String ownerWarning(ApprovalGuard.Owner owner, String group) {
+        String lead = "The matched identity has no active line manager who can approve this request";
+        if ("workgroup".equals(owner.kind)) {
+            return lead + ", so it was routed to the " + owner.name + " workgroup. If that workgroup"
+                    + " has no members, nobody will see the approval. Add members under"
+                    + " Setup > Groups > Workgroups.";
         }
-        if (!Util.isNullOrEmpty(acctUpn) && acctUpn.trim().toLowerCase().equals(ie)) {
-            sc.reasons.add("UPN equals identity email"); return 23;
-        }
-        String idLocal   = StringMatch.emailLocalPart(idEmail);
-        String acctLocal = firstNonEmpty(StringMatch.emailLocalPart(acctEmail), StringMatch.emailLocalPart(acctUpn));
-        if (!Util.isNullOrEmpty(acctLocal) && !Util.isNullOrEmpty(idLocal)) {
-            if (acctLocal.equals(idLocal)) { sc.reasons.add("Email local-part exact match"); return 20; }
-            double jw = StringMatch.jaroWinkler(StringMatch.normLogin(acctLocal), StringMatch.normLogin(idLocal));
-            if (jw >= 0.90) { sc.reasons.add("Email local-part strong fuzzy match"); return 10 + (jw - 0.90) / 0.10 * 8; }
-        }
-        return 0;
-    }
-
-    /** Username signal (max 20). */
-    private double usernameScore(String acctLogin, String idName, ScoreCard sc) {
-        String a = StringMatch.normLogin(acctLogin);
-        String b = StringMatch.normLogin(idName);
-        if (a.isEmpty() || b.isEmpty()) { return 0; }
-        if (a.equals(b)) { sc.reasons.add("Username exact (normalized) match"); return 20; }
-        double sim = Math.max(StringMatch.jaroWinkler(a, b), StringMatch.levenshteinRatio(a, b));
-        if (sim >= 0.93) { sc.reasons.add("Username very strong fuzzy match"); return 16 + (sim - 0.93) / 0.07 * 3; }
-        if (sim >= 0.85) { sc.reasons.add("Username medium fuzzy match");      return 10 + (sim - 0.85) / 0.08 * 5; }
-        if (sim >= 0.70) { sc.reasons.add("Username weak fuzzy match");        return  1 + (sim - 0.70) / 0.15 * 8; }
-        return 0;
-    }
-
-    /** Display-name signal (max 15), token-aware for name-order differences. */
-    private double displayScore(String acctDisplay, String idDisplay, String idFirst,
-                                String idLast, ScoreCard sc) {
-        String ad = StringMatch.normName(acctDisplay);
-        List<String> idForms = new ArrayList<String>();
-        if (!Util.isNullOrEmpty(idDisplay)) { idForms.add(StringMatch.normName(idDisplay)); }
-        if (!Util.isNullOrEmpty(idFirst) && !Util.isNullOrEmpty(idLast)) {
-            idForms.add(StringMatch.normName(idFirst + " " + idLast));
-        }
-        boolean token = false; double bestSim = 0;
-        for (String f : idForms) {
-            if (ad.equals(f)) { sc.reasons.add("Display name exact match"); return 15; }
-            if (StringMatch.tokenSetRatio(acctDisplay, f) >= 1.0) { token = true; }
-            bestSim = Math.max(bestSim, StringMatch.jaroWinkler(ad.replace(" ", ""), f.replace(" ", "")));
-        }
-        if (token)           { sc.reasons.add("Display name token match");        return 14; }
-        if (bestSim >= 0.85) { sc.reasons.add("Display name strong fuzzy match"); return 10 + (bestSim - 0.85) / 0.10 * 2; }
-        if (bestSim >= 0.70) { sc.reasons.add("Display name partial match");      return  5 + (bestSim - 0.70) / 0.15 * 4; }
-        return 0;
-    }
-
-    /** First/last-name signal (max 5), supporting evidence only. */
-    private double firstLastScore(String af, String al, String idf, String idl, ScoreCard sc) {
-        // First-name equality accepts exact (normName) OR nickname-canonical
-        // equality ("Bob" vs "Robert" via canonicalFirstName).
-        boolean fMatch = !Util.isNullOrEmpty(af) && !Util.isNullOrEmpty(idf)
-                && (StringMatch.normName(af).equals(StringMatch.normName(idf))
-                    || StringMatch.canonicalFirstName(af).equals(StringMatch.canonicalFirstName(idf)));
-        boolean lMatch = !Util.isNullOrEmpty(al) && !Util.isNullOrEmpty(idl)
-                && StringMatch.normName(al).equals(StringMatch.normName(idl));
-        if (fMatch && lMatch) { sc.reasons.add("First + last name match"); return 5; }
-        if (lMatch)           { sc.reasons.add("Last name match");        return 3; }
-        if (fMatch)           { sc.reasons.add("First name match");       return 2; }
-        double f = (!Util.isNullOrEmpty(af) && !Util.isNullOrEmpty(idf))
-                ? StringMatch.jaroWinkler(StringMatch.normLogin(af), StringMatch.normLogin(idf)) : 0;
-        double l = (!Util.isNullOrEmpty(al) && !Util.isNullOrEmpty(idl))
-                ? StringMatch.jaroWinkler(StringMatch.normLogin(al), StringMatch.normLogin(idl)) : 0;
-        if (f >= 0.9 && l >= 0.9) { sc.reasons.add("First/last fuzzy match"); return 4; }
-        if (f >= 0.9 || l >= 0.9) { return 1; }
-        return 0;
+        return lead + " and the " + group + " workgroup " + owner.note
+                + ", so it was routed to spadmin.";
     }
 
     // ----------------------- candidate retrieval ----------------------------
 
     /**
-     * Populate `out` with a bounded, deduplicated set of correlated candidate
-     * identities via indexable queries. Fuzzy similarity is NOT done at the DB
-     * layer (no Filter can express Jaro-Winkler) - we retrieve by exact/prefix
-     * keys here, then score in memory. The dummy owner is always excluded.
+     * Add up to `limit` correlated identities to `out`. The database can only
+     * match exact values and prefixes, so fuzzy comparison happens later, in
+     * memory. The dummy owner is excluded.
      */
     private void collectCandidates(SailPointContext ctx, Map<String, Identity> out, String dummy,
             int limit, String acctEmail, String acctUpn, String acctLogin, String acctFirst,
@@ -1819,15 +1271,14 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         if (out.size() < limit && !Util.isNullOrEmpty(acctLogin)) {
             addCandidates(out, queryIdentities(ctx, Filter.ignoreCase(Filter.eq("name", acctLogin)), dummy, 5), limit);
         }
-        // employeeId requires a SEARCHABLE identity attribute - guard against
-        // misconfiguration so a non-searchable attr name can't abort the scan.
+        // Fails if the configured attribute is not searchable. Skip it in that case.
         if (out.size() < limit && !Util.isNullOrEmpty(acctEmpId) && !Util.isNullOrEmpty(idEmpAttr)) {
             try {
                 addCandidates(out, queryIdentities(ctx,
                         Filter.ignoreCase(Filter.eq(idEmpAttr, acctEmpId)), dummy, 5), limit);
             } catch (Exception ex) {
                 log.warn("OrphanCorrelatorResource: employeeId candidate query failed (is ["
-                        + idEmpAttr + "] a searchable identity attribute?). Skipping. " + ex.getMessage());
+                        + idEmpAttr + "] a searchable identity attribute?). Skipping. " + forLog(ex.getMessage()));
             }
         }
         if (out.size() < limit && !Util.isNullOrEmpty(acctFirst) && !Util.isNullOrEmpty(acctLast)) {
@@ -1870,9 +1321,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Batch-query correlated identities by a single attribute using Filter.in().
-     * Splits into chunks of 50 to avoid oversized IN clauses. Adds results to
-     * the shared candidatePool, deduped by identity name.
+     * Add correlated identities whose `attr` is one of `values` to the pool.
+     * Queries 50 values at a time to keep the IN clause short.
      */
     private void batchQueryIdentities(SailPointContext ctx, Map<String, Identity> pool,
             String attr, List<String> values, int maxTotal) throws GeneralException {
@@ -1883,8 +1333,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
             QueryOptions qo = new QueryOptions();
             qo.addFilter(Filter.ignoreCase(Filter.in(attr, chunk)));
             qo.addFilter(Filter.eq("correlated", new Boolean(true)));
-            // CHUNK*3 headroom absorbs duplicate-attribute identities; deterministic
-            // ordering makes which candidates survive the cap stable across requests.
+            // Allows for several identities sharing a value. Sorting makes the same
+            // ones survive the cap every time.
             qo.setResultLimit(Math.min(CHUNK * 3, maxTotal - pool.size()));
             qo.addOrdering("name", true);
             List<Identity> found = ctx.getObjects(Identity.class, qo);
@@ -1898,161 +1348,52 @@ public class OrphanCorrelatorResource extends BasePluginResource {
         }
     }
 
-    /** Null-safe read of a Link attribute as a String. */
-    private String attr(Link l, String name) {
-        Object v = (l != null) ? l.getAttribute(name) : null;
-        return (v != null) ? v.toString().trim() : null;
-    }
-
-    /** First non-empty account value among a comma-separated candidate attr list. */
-    private String firstAccountValue(Link l, String csv) {
-        if (Util.isNullOrEmpty(csv)) { return null; }
-        for (String name : csv.split(",")) {
-            name = name.trim();
-            if (name.isEmpty()) { continue; }
-            String v = "nativeIdentity".equals(name) ? l.getNativeIdentity() : attr(l, name);
-            if (!Util.isNullOrEmpty(v)) { return v.trim(); }
-        }
-        return null;
-    }
-
-    /** Plugin setting value, or the supplied default when unset. */
-    private String setting(String key, String def) {
-        String v = getSettingString(key);
-        return Util.isNullOrEmpty(v) ? def : v;
-    }
-
-    /** First non-empty string from the arguments. */
-    private String firstNonEmpty(String... vals) {
-        if (vals != null) {
-            for (String v : vals) { if (!Util.isNullOrEmpty(v)) { return v; } }
-        }
-        return null;
-    }
-
-    /** Extract the leading RDN value of a DN (CN=foo,OU=... -> foo). */
-    private String cnFromDn(String dn) {
-        if (Util.isNullOrEmpty(dn)) { return null; }
-        String first = dn.split(",")[0];
-        int eq = first.indexOf('=');
-        return (eq >= 0) ? first.substring(eq + 1).trim() : first.trim();
-    }
-
-    /** Find the single Link for (nativeIdentity, application); null if none. */
-    private Link findLink(SailPointContext ctx, String nativeIdentity, String appName)
-            throws GeneralException {
-        QueryOptions qo = new QueryOptions();
-        qo.addFilter(Filter.eq("nativeIdentity", nativeIdentity));
-        qo.addFilter(Filter.eq("application.name", appName));
-        Iterator<Link> it = ctx.search(Link.class, qo);
+    /**
+     * IIQ skips a notification without an error if the recipient has no email
+     * address. This says who will not get one.
+     *
+     * @return null if everybody has an address, or if it cannot be checked
+     */
+    private String emailWarning(SailPointContext ctx, List<String> approvers, String requester) {
         try {
-            return (it != null && it.hasNext()) ? it.next() : null;
-        } finally {
-            Util.flushIterator(it);
+            StringBuilder names = new StringBuilder();
+            for (String name : approvers) {
+                Identity who = ctx.getObjectByName(Identity.class, name);
+                if (who != null && Util.isEmpty(ObjectUtil.getEffectiveEmails(ctx, who))) {
+                    if (names.length() > 0) { names.append(", "); }
+                    names.append(Util.isNullOrEmpty(who.getDisplayName()) ? name : who.getDisplayName());
+                }
+            }
+            StringBuilder text = new StringBuilder();
+            if (names.length() > 0) {
+                text.append("No email address in IdentityIQ for: ").append(names)
+                    .append(". Tell them about the request, because IdentityIQ cannot.");
+            }
+            Identity me = Util.isNullOrEmpty(requester) ? null : ctx.getObjectByName(Identity.class, requester);
+            if (me != null && Util.isEmpty(ObjectUtil.getEffectiveEmails(ctx, me))) {
+                if (text.length() > 0) { text.append(" "); }
+                text.append("You have no email address in IdentityIQ, so you will not be emailed the result.");
+            }
+            return text.length() == 0 ? null : text.toString();
+        } catch (Exception ex) {
+            log.warn("OrphanCorrelatorResource: could not check email addresses. " + forLog(ex.getMessage()));
+            return null;
         }
-    }
-
-    /** Plugin int setting, or the supplied default when unset/invalid. */
-    private int settingInt(String key, int def) {
-        try {
-            String v = getSettingString(key);
-            if (!Util.isNullOrEmpty(v)) { return Integer.parseInt(v.trim()); }
-        } catch (NumberFormatException nfe) {
-            log.warn("OrphanCorrelatorResource: invalid int setting [" + key + "]; using " + def);
-        }
-        return def;
-    }
-
-    /** Trim, returning null for null/blank. */
-    private String trimToNull(String s) {
-        if (s == null) { return null; }
-        s = s.trim();
-        return s.isEmpty() ? null : s;
-    }
-
-    /** Null-safe read of an Identity attribute (standard or extended) as String. */
-    private String idAttr(Identity id, String name) {
-        if (id == null || Util.isNullOrEmpty(name)) { return null; }
-        Object v = id.getAttribute(name);
-        return (v != null) ? v.toString().trim() : null;
-    }
-
-    /** Join a list into a comma-separated string (no external Util dependency). */
-    private String joinCsv(List<String> items) {
-        if (items == null || items.isEmpty()) { return ""; }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < items.size(); i++) {
-            if (i > 0) { sb.append(", "); }
-            sb.append(items.get(i));
-        }
-        return sb.toString();
     }
 
     /**
-     * Whole-token pattern match. The key is split on any non-alphanumeric run
-     * (space, '.', '_', '-', '\\', '@', '/', etc.) into tokens, and a pattern
-     * fires ONLY when it equals a complete token. This prevents false positives
-     * from fragments inside real names: e.g. "sam.payne" -> tokens [sam, payne],
-     * so the service pattern "sa" and the admin pattern "pa" no longer match a
-     * human account. Real cases still work: "sa" (the literal account), "svc_x"
-     * -> [svc, x], "admin.john" -> [admin, john], "batch-load" -> [batch, load].
-     * Trade-off: a pattern concatenated WITHOUT a delimiter (e.g. "svcbackup")
-     * is not flagged - add an explicit pattern or rely on delimited naming.
+     * Write an AuditEvent. A failure is logged and does not undo the action.
+     *
+     * @return false if it could not be saved
      */
-    private boolean nameHasPattern(String key, String patternsCsv) {
-        if (Util.isNullOrEmpty(key) || Util.isNullOrEmpty(patternsCsv)) { return false; }
-        String[] toks = key.toLowerCase().split("[^a-z0-9]+");
-        java.util.Set<String> tokens = new java.util.HashSet<String>(java.util.Arrays.asList(toks));
-        for (String p : patternsCsv.split(",")) {
-            p = p.trim().toLowerCase();
-            if (!p.isEmpty() && tokens.contains(p)) { return true; }
-        }
-        return false;
-    }
-
-    /** Configurable service/non-human account heuristic (now a scoring penalty). */
-    private boolean looksLikeServiceAccount(String key) {
-        return nameHasPattern(key, setting(SETTING_SERVICE_PATTS, DEF_SERVICE_PATTS));
-    }
-
-    /** Configurable admin/privileged account heuristic (scoring penalty). */
-    private boolean looksLikeAdminAccount(String key) {
-        return nameHasPattern(key, setting(SETTING_ADMIN_PATTS, DEF_ADMIN_PATTS));
-    }
-
-    /** Configurable test/non-production account heuristic (own flag + penalty). */
-    private boolean looksLikeTestAccount(String key) {
-        return nameHasPattern(key, setting(SETTING_TEST_PATTS, DEF_TEST_PATTS));
-    }
-
-    /**
-     * Write a native IIQ AuditEvent so correlation activity shows up in IIQ's
-     * own audit search and standard reports, and works on ANY database (no
-     * custom table required). Non-blocking - an audit failure never breaks the
-     * correlation.
-     */
-    private void auditEvent(SailPointContext ctx, String action, String target,
+    private boolean auditEvent(SailPointContext ctx, String action, String target,
                             String app, String matched, String score,
                             String adminUser, String detail) {
-        try {
-            AuditEvent ev = new AuditEvent();
-            ev.setSource(!Util.isNullOrEmpty(adminUser) ? adminUser : PLUGIN_NAME);
-            ev.setAction(action);
-            ev.setTarget(target);
-            ev.setApplication(app);
-            ev.setString1(matched);
-            ev.setString2(score);
-            ev.setString3(detail);
-            ctx.saveObject(ev);
-            ctx.commitTransaction();
-        } catch (Exception ex) {
-            log.warn("OrphanCorrelatorResource: AuditEvent write failed for [" + target + "]. " + ex.getMessage());
-        }
+        return ApprovalGuard.audit(ctx, adminUser, action, target, app, matched, score, detail);
     }
 
     /**
-     * Returns a 500 response with a SAFE, generic message (no internal details).
-     * Full exception detail is already logged server-side by the caller.
+     * A 500 response with a generic message. The caller has logged the detail.
      */
     private Response internalError(String operation) {
         Map<String, String> body = new HashMap<String, String>();
@@ -2062,10 +1403,8 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Returns a response with the given status whose message is serialized via
-     * the JAX-RS Map serializer — never hand-built JSON. This keeps any quotes,
-     * backslashes or braces in user-supplied values (app/identity names) from
-     * corrupting the response body.
+     * An error response. The message is serialized from a Map, so quotes or
+     * braces in an account name cannot break the JSON.
      */
     private Response jsonError(Response.Status status, String message) {
         Map<String, String> body = new HashMap<String, String>();
@@ -2074,8 +1413,7 @@ public class OrphanCorrelatorResource extends BasePluginResource {
     }
 
     /**
-     * Returns a 400/500 response whose message is serialized properly via
-     * the JAX-RS Map serializer — no string concatenation, no JSON injection.
+     * A 500 response with the given message.
      */
     private Response errorResponse(Object message) {
         Map<String, String> body = new HashMap<String, String>();

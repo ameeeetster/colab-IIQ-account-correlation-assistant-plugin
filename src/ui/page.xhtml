@@ -7,7 +7,7 @@
 <h:head>
   <title>Orphan Account Correlator</title>
      <link rel="stylesheet" type="text/css"
-           href="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/css/correlator.css?v=2_0_0"/>
+           href="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/css/correlator.css?v=2_0_11"/>
 </h:head>
 <h:body>
 <div ng-controller="OrphanCorrelatorCtrl" id="orc-root">
@@ -19,14 +19,14 @@
         <h1>Orphan Account Correlator</h1>
         <span class="orc-tag">Manual Correlation</span>
       </div>
-      <p>Identify and manually correlate uncorrelated accounts on any application</p>
+      <p>Find uncorrelated accounts on an application and link them to the right identity</p>
     </div>
   </div>
 
   <div class="orc-card orc-scan-card" ng-if="!scanRun">
     <div class="orc-card-head">
       <h2 class="orc-card-title">Scan Application</h2>
-      <p class="orc-card-sub">Select an application to find orphan accounts that require manual correlation.</p>
+      <p class="orc-card-sub">Select an application to find its orphan accounts.</p>
     </div>
     <div class="orc-card-body">
 
@@ -88,7 +88,7 @@
       <div class="alert alert-warning orc-truncation-warn" ng-if="scanCancelled &amp;&amp; !scanning">
         <i class="fa fa-exclamation-triangle"></i>
         <strong>Scan stopped early.</strong>
-        Showing the {{ results.length }} account(s) fetched so far &#8212; run the scan again to load them all.
+        Showing the {{ results.length }} account(s) found so far. Run the scan again to load them all.
       </div>
 
       <!-- Status line for last scan -->
@@ -187,7 +187,7 @@
     </div>
   </div>
 
-  <!-- Compact toolbar: confidence filter pills (left) + count + actions (right) -->
+  <!-- Filter pills, count and actions -->
   <div class="orc-toolbar2" ng-if="results.length > 0">
     <ul class="nav nav-tabs orc-filters">
       <li ng-class="{active: activeFilter==='ALL'}"><a href="" ng-click="setFilter('ALL')">All <span class="badge">{{ summary.total }}</span></a></li>
@@ -252,7 +252,7 @@
       </div>
     </div>
 
-    <!-- Footer: auto-apply note + Clear All -->
+    <!-- Note and Clear All -->
     <div class="orc-filterpanel-foot">
       <span class="orc-filter-autonote"><i class="fa fa-info-circle"></i> Filters apply automatically</span>
       <button type="button" class="btn btn-default btn-sm" ng-click="clearFilters()"
@@ -260,7 +260,7 @@
     </div>
   </div>
 
-  <!-- Bulk action bar (Access-Review style) -->
+  <!-- Bulk action bar -->
   <div class="orc-bulkbar" ng-if="results.length > 0 &amp;&amp; selectedCount() > 0">
     <div class="orc-bulk-info">
       <i class="fa fa-check-square"></i>
@@ -287,7 +287,10 @@
   <!-- Bulk approval result toast -->
   <div class="orc-bulk-toast orc-approval-toast" ng-if="bulkApprovalSummary">
     <i class="fa fa-paper-plane-o"></i>
-    Sent <strong>{{ bulkApprovalSummary.success }}</strong> account(s) for manager approval<span ng-if="bulkApprovalSummary.failed > 0">, <strong>{{ bulkApprovalSummary.failed }}</strong> failed/skipped (already pending or no manager)</span>.
+    Sent <strong>{{ bulkApprovalSummary.success }}</strong> account(s) for manager approval<span ng-if="bulkApprovalSummary.failed > 0">, <strong>{{ bulkApprovalSummary.failed }}</strong> not sent</span>.
+      <ul ng-if="bulkApprovalSummary.reasons.length" style="margin:6px 0 0;padding-left:18px;max-height:140px;overflow:auto;">
+        <li ng-repeat="reason in bulkApprovalSummary.reasons track by $index">{{ reason }}</li>
+      </ul>
     <a href="" ng-click="bulkApprovalSummary = null" class="orc-toast-x">&times;</a>
   </div>
 
@@ -295,7 +298,7 @@
   <div class="orc-bulk-toast orc-approval-toast" ng-if="approvalToast">
     <i class="fa fa-paper-plane-o"></i>
     Sent to <strong>{{ approvalToast.manager }}</strong> for approval: <strong>{{ approvalToast.account }}</strong>.
-    The account will be correlated once the manager approves.
+    The account will be linked once it is approved.
     <a href="" ng-click="approvalToast = null" class="orc-toast-x">&times;</a>
   </div>
 
@@ -310,7 +313,7 @@
             </th>
             <th style="width:21%;">Orphan Account</th>
             <th style="width:18%;">Suggested Identity</th>
-            <th style="width:10%;" class="text-center" title="High 80-100 - Medium 50-79 - Low below 50">Confidence</th>
+            <th style="width:10%;" class="text-center" title="High 80-100, Medium 50-79, Low below 50">Confidence</th>
             <th style="width:35%;">Match Reason</th>
             <th style="width:14%;" class="text-center">Action</th>
           </tr>
@@ -346,7 +349,7 @@
                   <div class="orc-identity-sub">{{ r.matchedIdentityName }}</div>
                   <div class="orc-identity-sub" ng-if="r.matchedIdentityEmail">{{ r.matchedIdentityEmail }}</div>
                   <div ng-if="r.matchedIdentityInactive" class="orc-amb-flag"
-                       title="The matched identity is inactive - this account likely belongs to a leaver">
+                       title="The matched identity is inactive. The account probably belongs to someone who has left.">
                     <i class="fa fa-user-times"></i> Inactive identity
                   </div>
                 </div>
@@ -362,7 +365,7 @@
               </div>
             </td>
             <td class="orc-detail" title="{{ r.matchDetail }}">
-              <div class="orc-detail-text">{{ r.matchDetail || ' - ' }}</div>
+              <div class="orc-detail-text">{{ r.matchDetail }}</div>
               <div ng-if="r.warnings.length > 0" class="orc-warn-list">
                 <div ng-repeat="w in r.warnings" class="orc-warn"><i class="fa fa-exclamation-circle"></i> {{ w }}</div>
               </div>
@@ -370,24 +373,24 @@
             <td class="text-center">
               <span ng-if="r.correlated" class="text-success"><i class="fa fa-check-circle"></i> Done</span>
               <span class="orc-action-stack" ng-if="!r.correlated &amp;&amp; r.matchedIdentityName">
-                <!-- Direct correlate: only for confident, non-ambiguous matches -->
+                <!-- Offered for every match. The server refuses one below matchThreshold. -->
                 <button type="button" class="btn btn-success btn-xs"
                   ng-if="isEligible(r)"
                   ng-click="openConfirm(r)"
-                  title="Correlate immediately (admin action)">
+                  title="Link the account now, without approval">
                   <i class="fa fa-link"></i> Correlate
                 </button>
-                <!-- Manager approval: available for ANY matched candidate (safe path) -->
+                <!-- Offered for every match. Below matchThreshold it needs a reason. -->
                 <button type="button" class="btn btn-primary btn-xs"
                   ng-if="canCorrelate &amp;&amp; r.approvalStatus !== 'pending'"
                   ng-click="openApprovalRequest(r)"
-                  title="Send to line manager for approval first">
+                  title="Ask for approval before linking">
                   <i class="fa fa-paper-plane-o"></i> Send for Approval
                 </button>
                 <button type="button" class="btn btn-default btn-xs orc-sent-btn"
                   ng-if="r.approvalStatus === 'pending'"
                   disabled="disabled"
-                  title="An approval is already pending with the manager for this account">
+                  title="An approval for this account is already open">
                   <i class="fa fa-clock-o"></i> Sent for Approval
                 </button>
                 <span ng-if="!canCorrelate &amp;&amp; r.approvalStatus !== 'pending'" class="text-muted">
@@ -402,8 +405,7 @@
         </tbody>
       </table>
 
-      <!-- Results pager: only the current page of rows is rendered, so the
-           browser stays responsive even with thousands of total results. -->
+        <!-- Results pager -->
       <div class="orc-pager" ng-if="results.length > 0">
         <span class="orc-pager-size">
           Items per page
@@ -442,11 +444,11 @@
         <div class="modal-body">
           <p>
             You are about to correlate <strong>{{ selectedCorrelatableCount() }}</strong> account(s) to their matched
-            identities. This attaches each account to its identity and cannot be undone without an aggregation cycle.
+            identities. Aggregation keeps these links, so a wrong one has to be moved by hand in IdentityIQ.
           </p>
           <div class="alert alert-warning" ng-if="selectedRowsHasLow()">
             <i class="fa fa-exclamation-triangle"></i>
-            Some selected matches score <strong>below 80</strong> - review before proceeding.
+            Some selected matches score <strong>below 80</strong>. Review them before you continue.
           </div>
           <div class="alert alert-danger" ng-if="bulkError">
             <i class="fa fa-times-circle"></i> {{ bulkError }}
@@ -475,8 +477,8 @@
         <div class="modal-body">
           <p>
             You are about to send <strong>{{ selectedCount() }}</strong> account(s) to their matched identity's
-            line manager for approval. Each manager receives a work item and an email; each account is correlated
-            only after that manager approves.
+            line manager for approval. Each manager gets a work item, and an email if they have an address in IdentityIQ. Each
+            account is linked only after that manager approves.
           </p>
           <div class="alert alert-info" style="margin-bottom:0;">
             <i class="fa fa-info-circle"></i>
@@ -510,7 +512,7 @@
         </div>
         <div class="modal-body">
           <p class="text-muted" style="margin-bottom:16px;">
-            Review the details below before correlating. This action attaches the account to the identity and cannot be undone without an aggregation cycle.
+            Check the details before you continue. Aggregation keeps this link, so a wrong one has to be moved by hand in IdentityIQ.
           </p>
           <table class="table table-condensed table-bordered">
             <tr><th class="orc-confirm-th">Orphan account</th><td><code>{{ pendingCorrelation.nativeIdentity }}</code></td></tr>
@@ -523,7 +525,7 @@
           </table>
           <div class="alert alert-warning" ng-if="pendingCorrelation.score &lt; 80">
             <i class="fa fa-exclamation-triangle"></i>
-            <strong>Score {{ pendingCorrelation.score }}/100.</strong> Lower-scoring match &mdash; verify the identity manually before confirming, or send for manager approval instead.
+            <strong>Score {{ pendingCorrelation.score }}/100.</strong> This is a weaker match. Check that the identity is right, or send it for approval instead.
           </div>
           <div class="alert alert-warning" ng-if="pendingCorrelation.warnings.length > 0">
             <i class="fa fa-exclamation-triangle"></i>
@@ -565,9 +567,9 @@
           <p class="text-muted" style="margin-bottom:16px;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'manager'">
             A work item will be sent to the matched identity's line manager.
             The account will only be correlated after the manager approves.
-            If that identity has no active line manager, the request escalates to the
-            <code>ServiceAccount-Approvers</code> workgroup &#8212; or to <code>spadmin</code>
-            if that workgroup is not installed.
+            If that identity has no active manager who can approve, the request goes to the
+            <code>ServiceAccount-Approvers</code> workgroup. If you are a member of that
+            workgroup, or it does not exist, it goes to <code>spadmin</code>.
           </p>
           <p class="text-muted" style="margin-bottom:16px;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'identity'">
             A work item will be sent to the matched identity to confirm account ownership.
@@ -586,31 +588,42 @@
           </table>
           <div class="alert alert-info" style="margin-bottom:0;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'manager'">
             <i class="fa fa-info-circle"></i>
-            <strong>The line manager will:</strong> receive an email notification and see a work item
-            in their IIQ Approvals inbox. Correlation happens only on their approval.
+            The manager gets a work item under Approvals in IdentityIQ, and an email if they have an address there.
           </div>
           <div class="alert alert-info" style="margin-bottom:0;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'identity'">
             <i class="fa fa-info-circle"></i>
-            <strong>The matched identity will:</strong> receive a work item asking them to confirm
-            this is their account. Correlation happens only after they confirm.
+            The work item asks them whether this is their account.
           </div>
           <div class="alert alert-info" style="margin-bottom:0;" ng-if="!approvalSent &amp;&amp; approvalTarget === 'both'">
             <i class="fa fa-info-circle"></i>
-            <strong>Step 1:</strong> The matched identity confirms ownership.
-            <strong>Step 2:</strong> Their manager approves the correlation.
-            Both must approve for the account to be linked.
+            The manager gets a work item only after the identity has confirmed.
           </div>
-          <!-- Success confirmation: modal stays open so the user always sees it. -->
+          <!-- Below the match threshold: needs the override right and a reason. -->
+          <div class="alert alert-warning" style="margin-top:10px;margin-bottom:0;"
+               ng-if="!approvalSent &amp;&amp; needsOverride()">
+            <i class="fa fa-exclamation-triangle"></i>
+            <strong>Below the match threshold ({{ matchThreshold }}).</strong>
+            <span ng-if="!canOverrideThreshold">You need the Override Orphan Match Threshold right to send this.</span>
+            <div ng-if="canOverrideThreshold">
+              <label style="font-weight:600;display:block;margin-top:6px;">Reason (required, recorded in the audit log and shown to the manager)</label>
+              <textarea class="form-control" rows="2" maxlength="300"
+                        ng-model="approvalForm.overrideReason" ng-disabled="requestingApproval"></textarea>
+            </div>
+          </div>
+          <!-- The dialog stays open so that this is not missed. -->
           <div class="alert alert-success" style="margin-bottom:0;" ng-if="approvalSent">
             <i class="fa fa-check-circle"></i>
-            <strong>Sent for approval.</strong> A work item and email notification have gone to
+            <strong>Sent for approval.</strong> A work item has gone to
             <strong>{{ approvalSent.manager }}</strong> for <strong>{{ approvalSent.account }}</strong>.
-            The account will be correlated only after all required approvals are completed. You'll get an email with the outcome.
+            The account will be linked only after every approval is complete.
+            <span ng-if="!approvalSent.emailWarning">The approver is notified by email, and you will be emailed the result.</span>
           </div>
-          <!-- The matched identity had no usable line manager, so the workflow
-               escalated. Say so plainly: the operator needs to know the item did
-               NOT reach a manager, and that a memberless workgroup (or spadmin)
-               means nobody may be watching that inbox. -->
+          <div class="alert alert-warning" style="margin-top:10px;margin-bottom:0;"
+               ng-if="approvalSent &amp;&amp; approvalSent.emailWarning">
+            <i class="fa fa-envelope-o"></i> {{ approvalSent.emailWarning }}
+          </div>
+          <!-- Shown when the approval did not go to a line manager. Nobody may be
+               watching the fallback workgroup or spadmin. -->
           <div class="alert alert-warning" style="margin-top:10px;margin-bottom:0;"
                ng-if="approvalSent &amp;&amp; approvalSent.ownerWarning">
             <i class="fa fa-exclamation-triangle"></i>
@@ -624,7 +637,7 @@
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-default" ng-if="!approvalSent" ng-click="cancelApprovalRequest()" ng-disabled="requestingApproval">Cancel</button>
-          <button type="button" class="btn btn-primary" ng-if="!approvalSent" ng-click="doRequestApproval()" ng-disabled="requestingApproval">
+          <button type="button" class="btn btn-primary" ng-if="!approvalSent" ng-click="doRequestApproval()" ng-disabled="requestingApproval || approvalBlocked()">
             <i class="fa" ng-class="requestingApproval ? 'fa-spinner fa-spin' : 'fa-paper-plane-o'"></i>
             {{ requestingApproval ? ' Sending...' : ' Send for Approval' }}
           </button>
@@ -637,24 +650,17 @@
   </div>
 
 </div>
-<!-- Bundle AngularJS v1.8.3 (MIT, (c) 2010-2020 Google LLC) - the final
-     open-source AngularJS release. Some IIQ builds do NOT load AngularJS on
-     plugin pages, so the plugin ships its own copy and does not depend on the
-     host. Must load BEFORE correlator.js.
-
-     Licence: MIT. Full text in THIRD-PARTY-NOTICES at the repository root.
-     Sourced from https://ajax.googleapis.com/ajax/libs/angularjs/1.8.3/angular.min.js
-
-     NOTE: earlier builds of this plugin shipped a file whose banner read
-     "AngularJS NES v1.9.10 / (c) 2023 HeroDevs, Inc." while the docs claimed
-     1.8.0. HeroDevs NES is a commercial post-EOL support build and is NOT
-     redistributable in a public release, so it was replaced with the stock MIT
-     build. Do not reintroduce an NES build here. -->
+  <!-- AngularJS 1.8.3 (MIT, Google LLC), from
+       https://ajax.googleapis.com/ajax/libs/angularjs/1.8.3/angular.min.js
+       The licence is in THIRD-PARTY-NOTICES. Some IIQ builds do not load AngularJS
+       on plugin pages, so the plugin brings its own. It must load before
+       correlator.js. Do not replace it with a HeroDevs NES build, which may not
+       be redistributed. -->
 <script type="text/javascript"
   src="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/js/lib/angular.min.js?v=2_0_1">
 </script>
 <script type="text/javascript"
-  src="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/js/correlator.js?v=2_0_0">
+  src="#{plugins.requestContextPath}/plugin/OrphanCorrelator/ui/js/correlator.js?v=2_0_11">
 </script>
 </h:body>
 </html>

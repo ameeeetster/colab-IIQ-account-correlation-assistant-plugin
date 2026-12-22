@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-    Orphan Correlator Plugin - Build Script
+    Orphan Account Correlator: build script
 
     Compiles the Java sources under src/ into lib/OrphanCorrelator.jar
     and packages the full plugin as
@@ -9,8 +9,7 @@
     USAGE
     =====
     1. Set the IIQ_HOME property below to the path of your IIQ web app
-       installation (the directory that contains WEB-INF/lib). On the
-       lab this is typically:
+       installation (the directory that contains WEB-INF/lib), for example:
          C:\\Tomcat\\webapps\\identityiq
 
        Or override on the command line:
@@ -23,13 +22,13 @@
     3. The packaged plugin will be at:
          dist/identityiq-account-correlation-assistant-plugin-${plugin.version}.zip
 
-       Install via IIQ -> Gear -> Plugins -> New -> upload the zip.
+       To install, upload it under Gear > Plugins > New.
 
     PREREQUISITES
     =============
     - Apache Ant 1.9.8+ on PATH (required for javac's release attribute)
-    - JDK 8 or later - compiled with release="8" to Java 8 bytecode
-      (built/shipped with JDK 17; IIQ 8.x runs on Java 8/11/17)
+    - JDK 9 or later. release="8" produces Java 8 bytecode, which every
+      supported IIQ version can run. Releases are built with JDK 17
     - IIQ web application installed locally (used as classpath source)
 -->
 <project name="OrphanCorrelator" default="package" basedir=".">
@@ -39,11 +38,9 @@
     <!-- Override on command line: ant -DIIQ_HOME=... -->
     <property name="IIQ_HOME"    value="C:/Tomcat/webapps/identityiq"/>
     <property name="plugin.name" value="OrphanCorrelator"/>
-    <!-- Keep in sync with manifest.xml's Plugin version="..." attribute - this
-         one is only informational metadata inside the compiled jar itself;
-         manifest.xml is the value IIQ's plugin installer/upgrader actually
-         checks. -->
-    <property name="plugin.version" value="2.0.2"/>
+    <!-- Keep the same as the version in manifest.xml, which is the one IIQ checks
+         when it installs or upgrades. This one names the zip and labels the jar. -->
+    <property name="plugin.version" value="2.0.11"/>
 
     <property name="src.dir"     value="${basedir}/src"/>
     <property name="build.dir"   value="${basedir}/build"/>
@@ -51,8 +48,7 @@
     <property name="lib.dir"     value="${basedir}/lib"/>
     <property name="dist.dir"    value="${basedir}/dist"/>
 
-    <!-- IIQ provides identityiq.jar in WEB-INF/lib and the javax.ws.rs API
-         (jersey-core or similar) - all needed for compile -->
+    <!-- identityiq.jar and the javax.ws.rs API, both needed to compile. -->
     <property name="iiq.lib.dir" value="${IIQ_HOME}/WEB-INF/lib"/>
 
     <path id="iiq.classpath">
@@ -77,11 +73,8 @@
     </target>
 
     <target name="clean" description="Remove build artefacts">
-        <!-- lib/ is deleted wholesale on the assumption it holds only this
-             plugin's own compiled jar. If a third-party dependency jar is
-             ever added to lib/ by hand, `ant clean` will destroy it with no
-             restore path other than re-adding it - worth remembering before
-             vendoring anything else in here. -->
+        <!-- Deletes lib/ completely. It should only ever hold the compiled plugin
+             jar, so do not keep other libraries there. -->
         <delete dir="${build.dir}"/>
         <delete dir="${dist.dir}"/>
         <delete dir="${lib.dir}"/>
@@ -125,12 +118,16 @@
                 <include name="src/**"/>
                 <include name="lib/**"/>
             </fileset>
+            <!-- An upgrade imports only import/upgrade/, so the same objects go there
+                 too. The workgroup is left out: its members belong to the customer. -->
+            <zipfileset dir="${basedir}/import/install" prefix="import/upgrade"
+                        excludes="Workgroup-*.xml"/>
             <exclude name="build/**"/>
             <exclude name="dist/**"/>
         </zip>
         <echo>===============================================================</echo>
         <echo>Plugin built: ${dist.dir}/identityiq-account-correlation-assistant-plugin-${plugin.version}.zip</echo>
-        <echo>Install via IIQ -- Gear -- Plugins -- New -- upload .zip</echo>
+        <echo>To install, upload it under Gear > Plugins > New</echo>
         <echo>===============================================================</echo>
     </target>
 

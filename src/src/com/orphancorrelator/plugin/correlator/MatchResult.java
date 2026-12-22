@@ -4,14 +4,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * POJO representing a single orphan account and its best-match identity as
- * produced by the weighted scoring engine.
- *
- * Serialised to JSON by the JAX-RS layer and consumed by the UI.
+ * One orphan account and its best match. Sent to the UI as JSON.
  */
 public class MatchResult {
 
-    /** Strategy constants - retained for back-compat / audit labelling. */
+    /** Strategy labels. The engine sets only SERVICE and SCORED. */
     public static final String STRATEGY_EMAIL       = "Email";
     public static final String STRATEGY_LOGIN       = "Login Name";
     public static final String STRATEGY_NAME        = "Full Name";
@@ -28,7 +25,7 @@ public class MatchResult {
     private String dummyIdentityName;
 
     // --- Match result fields ---
-    private String matchedIdentityId;       // IIQ Identity id (for deep-linking to the identity page)
+    private String matchedIdentityId;       // used for the link to the identity page
     private String matchedIdentityName;
     private String matchedIdentityDisplayName;
     private String matchedIdentityEmail;
@@ -36,17 +33,17 @@ public class MatchResult {
     private String matchDetail;
 
     // --- Scoring fields ---
-    private int     score;                 // final 0-100 score for the best match
-    private int     secondScore;           // best runner-up score (for gap/ambiguity)
-    private boolean ambiguous;             // best vs runner-up gap below threshold
+    private int     score;                 // best match, 0-100
+    private int     secondScore;           // runner-up
+    private boolean ambiguous;             // the two are closer than ambiguityGap
     private List<String> reasons  = new ArrayList<String>();
     private List<String> warnings = new ArrayList<String>();
 
     // --- Action fields ---
     private String  errorMessage;
-    private boolean approvalPending;       // an open manager-approval workflow exists for this account
-    private boolean testAccount;           // account name matches a test/non-production pattern
-    private boolean matchedIdentityInactive; // matched identity is inactive (likely a leaver) - flag, not penalty
+    private boolean approvalPending;       // an approval is already open
+    private boolean testAccount;           // name matches a test-account pattern
+    private boolean matchedIdentityInactive; // shown as a warning, does not lower the score
 
     public MatchResult() {}
 

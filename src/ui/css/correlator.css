@@ -1,9 +1,6 @@
 /*
- * Orphan Account Correlator - Plugin stylesheet (v2)
- *
- * IIQ 8.x ships Bootstrap 3 + Open Sans + Font Awesome already.
- * This file restyles the plugin into a modern card-based UI while keeping
- * every Angular binding and class the controller/markup rely on.
+ * Orphan Account Correlator stylesheet. IIQ already provides Bootstrap 3, Open
+ * Sans and Font Awesome.
  *
  * Palette:  primary #0071BC  primary-dark #005a96  accent #00a3e0
  *           ink #2b3a4a  muted #6b7c8c  line #e3e9ef  surface #ffffff
@@ -25,7 +22,7 @@
     padding: 24px;
 }
 
-/* Primary action - SailPoint blue (scoped override of Bootstrap btn-primary) */
+/* Primary buttons, on this page only */
 #orc-root .btn-primary {
     background: var(--orc-primary);
     border-color: var(--orc-primary);
@@ -283,7 +280,7 @@
     .orc-field-full { grid-column: 1 / -1; }
 }
 
-/* keep old class working if referenced, but neutralise its border */
+/* Without the default border */
 .orc-page-header { border: none; margin: 0; padding: 0; }
 
 /* ============================ Cards ============================ */
@@ -374,8 +371,7 @@
 .orc-filters > li.active .badge { background: rgba(255,255,255,.25); color: #fff; }
 
 /* ============================ Table ============================ */
-/* Fill full width with percentage columns (summing to 100%) so the spare space
-   is spread evenly across columns - no big gap before Action, no right-edge blank. */
+/* Column widths are percentages that add up to 100. */
 #orc-root .table { margin: 0; table-layout: fixed; width: 100%; }
 #orc-root .table > thead > tr > th {
     background: #eeeef8;
@@ -399,7 +395,7 @@
     vertical-align: middle;
     font-size: 12.5px;
     overflow: hidden;
-    height: 44px;            /* uniform row rhythm; taller content still expands */
+    height: 44px;            /* a minimum: taller content expands the row */
 }
 #orc-root .table-hover > tbody > tr:hover { background-color: #f3f9ff !important; }
 
@@ -407,7 +403,7 @@
 #orc-root .table > tbody > tr:nth-child(even) { background-color: #fafbfe; }
 #orc-root .table-hover > tbody > tr:hover { background-color: #eef6ff !important; }
 
-/* Orphan account column - compact avatar + name + OU path */
+/* Orphan account column: avatar, name and OU path */
 .orc-col-orphan { overflow: hidden; }
 .orc-orphan { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .orc-orphan-ico {
@@ -440,10 +436,10 @@
 .orc-orphan-path .fa { font-size: 9.5px; margin-right: 3px; opacity: .65; }
 .orc-done-pill { font-size: 9.5px; padding: 1px 6px; margin-left: 6px; vertical-align: middle; }
 
-/* Soften empty-state dashes so they recede instead of shouting */
+/* Placeholder for an empty cell */
 #orc-root .table .text-muted { color: #c2c9d4; }
 
-/* Match-detail cell: readable, wraps fully (no clamp - warnings must show) */
+/* Match reason. It wraps so that warnings are always visible. */
 .orc-detail {
     max-width: none;
     font-size: 12px;
@@ -455,7 +451,7 @@
     overflow: visible;
 }
 
-/* Confidence accent via left border instead of full-row wash */
+/* Left border shows the confidence */
 tr.orc-row-high   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
 tr.orc-row-medium td:first-child { box-shadow: inset 4px 0 0 var(--orc-primary); }
 tr.orc-row-low    td:first-child { box-shadow: inset 4px 0 0 #c79a2e; }
@@ -510,7 +506,7 @@ tr.orc-row-done   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
 #orc-root .label-danger  { background-color: #d9534f; color:#fff; }
 #orc-root .label-default { background-color: #e7edf3; color: #5a6b7b; }
 
-/* Numeric score chip - solid colour by score value */
+/* Score, coloured by value */
 .orc-score {
     display: inline-block;
     padding: 3px 10px;
@@ -535,7 +531,7 @@ tr.orc-row-done   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
 .orc-warn-list { margin-top: 5px; }
 .orc-warn { color: #b5862a; font-size: 11px; line-height: 1.4; }
 .orc-warn .fa { margin-right: 4px; }
-/* strategy badge - subtle outline */
+/* Strategy badge */
 #orc-root td .label-default.orc-strategy,
 .orc-strategy {
     background: #eef3f8 !important;
@@ -544,7 +540,7 @@ tr.orc-row-done   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
     font-weight: 600;
 }
 
-/* Action buttons - uniform, bright, full-width within a roomy column */
+/* Action buttons fill their column */
 #orc-root .btn-xs { border-radius: 7px; padding: 7px 10px; font-size: 12px; font-weight: 700; }
 #orc-root .btn-success { background: #22a85a; color: #fff; }
 #orc-root .btn-success:hover { background: #1c8d4b; }
@@ -573,8 +569,7 @@ tr.orc-row-done   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
 }
 
 /* ============================ Bulk select ============================ */
-/* Narrow select column: just a small checkbox, minimal padding (override the
-   default 12px cell padding so it doesn't waste horizontal space). */
+/* Checkbox column, narrower than the default cell padding allows */
 #orc-root .table > thead > tr > th.orc-cbcol,
 #orc-root .table > tbody > tr > td.orc-cbcol {
     padding-left: 8px;
@@ -582,7 +577,7 @@ tr.orc-row-done   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
     text-align: center;
 }
 .orc-cbcol input { cursor: pointer; transform: scale(1.05); margin: 0; }
-/* Let the orphan cell hug the checkbox column instead of a wide gap. */
+/* Smaller gap after the checkbox column */
 #orc-root .table > thead > tr > th.orc-col-orphan,
 #orc-root .table > tbody > tr > td.orc-col-orphan { padding-left: 6px; }
 .orc-bulkbar {
@@ -640,7 +635,7 @@ tr.orc-row-done   td:first-child { box-shadow: inset 4px 0 0 #2e9e5b; }
     .orc-stats { grid-template-columns: 1fr; }
 }
 
-/* Greyed, non-clickable "Sent for Approval" state (an approval already pending) */
+/* "Sent for Approval" button while an approval is open */
 .orc-sent-btn[disabled] {
     opacity: .7;
     cursor: not-allowed;

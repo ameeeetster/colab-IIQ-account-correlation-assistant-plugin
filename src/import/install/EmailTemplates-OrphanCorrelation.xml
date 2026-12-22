@@ -3,86 +3,55 @@
 <sailpoint>
 
   <!--
-      Sent to the work item owner (line manager, fallback workgroup, or the
-      matched identity for the confirmation step) when an approval work item
-      is opened by Workflow-OrphanCorrelationApproval.
+      Sent to the approver (manager, fallback workgroup or matched identity) when
+      Workflow-OrphanCorrelationApproval opens a work item.
 
-      Variables provided by the workflow via the Approval step's `send` list:
-        orcNativeIdentity, orcApplicationName, orcIdentityName,
-        orcIdentityDisplay, orcStrategy, orcScore, orcMatchDetail,
-        orcAccountSummary
-      Plus the standard work item notification context ($item = the WorkItem).
+      Variables come from the approval step's send list: orcNativeIdentity,
+      orcApplicationName, orcIdentityName, orcIdentityDisplay, orcStrategy,
+      orcScore, orcMatchDetail, orcAccountSummary and, for the manager only,
+      orcOverrideReason. $item is the work item.
 
-      The Review buttons use the DOCUMENTED direct work item link mechanism
-      (IIQ 8.5 Lifecycle Manager guide, "Using Direct Work Item Links in Email
-      Templates"): $spTools.formatURL('/ui/index.jsf#/commonWorkItem')/$item.id.
-      The base URL comes from Global Settings > IdentityIQ Settings >
-      Notification Settings > Server Root Path - nothing is hardcoded here.
-      If $item is unavailable, the buttons fall back to the My Work landing
-      page via the same Server Root Path mechanism.
+      The buttons link straight to the work item, as described in the IIQ 8.5
+      Lifecycle Manager guide under "Using Direct Work Item Links in Email
+      Templates". The base URL is the Server Root Path in Global Settings >
+      IdentityIQ Settings > Notification Settings. Without $item they open the
+      My Work page.
 
-      HTML is table-based with inline styles only - email clients do not
-      reliably support CSS classes or stylesheets.
+      The layout uses tables and inline styles because email clients do not
+      support stylesheets reliably.
 
-      ===================================================================
-      HTML ESCAPING - DO NOT ADD MANUAL ESCAPING HERE
-      ===================================================================
-      The IIQ 8.5 System Configuration guide, "IdentityIQ Email Templates >
-      HTML Escaping", documents this as HTML-entity escaping:
+      HTML escaping
+      =============
+      Do not escape variables here. IIQ does it, according to the 8.5 System
+      Configuration guide ("IdentityIQ Email Templates > HTML Escaping"):
 
         "For security reasons, all HTML strings passed into a HTML email
          template using variables have their HTML escaped."
-        "HTML content that is part of the template body itself is not
-         escaped."
 
-      LAB-VERIFIED (2026-08-22, IIQ 8.5, this exact template, the
-      ${comments} variable in "Orphan Correlation Result"): submitting
-      <a href="http://example.com">click</a> as an approver comment and
-      reading the RAW email source (not the rendered view - Gmail "Show
-      original") showed neither a live <a href> tag NOR the entity-escaped
-      form the doc above describes (which would read as visible literal
-      text like &lt;a href="..."&gt;click&lt;/a&gt;). The tag was removed
-      entirely and only its inner text survived ("click"). So for this
-      variable the observed behaviour is tag-STRIPPING, not entity-
-      escaping - a different mechanism than the doc describes, though the
-      security OUTCOME the doc promises (no live injected link) still
-      held. Do not assume the doc's entity-escaping description is
-      literally what happens for every variable/context; what matters
-      operationally is that this was empirically re-verified safe here.
+      Tested on IIQ 8.5 on 2026-08-22: an approver comment containing
+      <a href="http://example.com">click</a> arrived in the raw message as
+      "click". The tag had been removed, where the guide says it would be
+      escaped. Either way no live link got through. Escaping by hand as well
+      could show &lt; to the reader.
 
-      Adding a manual escape (e.g. $var.replace("<","&lt;")) is still
-      wrong: if IIQ's own handling ever does entity-escape a value,
-      double-escaping makes '&lt;' show up literally on screen.
+      Two rules keep this protection working:
 
-      Two rules keep the automatic escaping working - both matter:
+        1. The Body must start with <html>. IIQ looks at the start of the body
+           to decide whether it is HTML, and text it does not recognise as HTML
+           is not escaped. The 8.5 release notes fix a case where Velocity code
+           came before the tag, but this plugin also supports 8.1.
 
-        1. The <Body> CDATA must OPEN with <html>. Never put Velocity
-           (#set, #if, ##comment) before the <html> tag. IIQ decides
-           whether a template is HTML by inspecting the leading content;
-           VTL in front of it has caused mis-detection (see the 8.5
-           release notes, "HTML EmailTemplates are accurately determined
-           to be HTML when Velocity code precedes the HTML tag"). A
-           template not detected as HTML is NOT escaped - which is the
-           exact exposure this note exists to prevent - and additionally
-           renders as plain text. This plugin supports IIQ 8.1+, so do
-           not assume the fixed behaviour is present.
-
-        2. Never introduce the legacy $(variableName) syntax. Per the
-           same guide, if $(...) appears ANYWHERE in a template, the
-           whole template bypasses Velocity and every #if/#set below is
-           printed literally.
-
-      Verified against the shipped templates: both Bodies open with
-      <html>, and neither contains $(...).
+        2. Never use the old $(variableName) syntax. One occurrence anywhere
+           turns Velocity off for the whole template, and every #if below would
+           be printed as text.
   -->
   <EmailTemplate name="Orphan Correlation Approval Request">
     <Description>
-      Sent to the approval work item owner (manager, fallback workgroup, or
-      the matched identity) when an admin requests approval before
-      correlating an orphan account.
+      Asks the approver (manager, fallback workgroup or matched identity) to
+      decide whether an orphan account is linked to an identity.
     </Description>
-    <!-- No <From> - IIQ uses the system sender configured in Global Settings > Notifications -->
-    <Subject>Action Required: Orphan Account Correlation Approval for ${orcIdentityDisplay}</Subject>
+    <!-- No <From>, so IIQ uses the sender in Global Settings > Notifications. -->
+    <Subject>Action required: orphan account approval for ${orcIdentityDisplay}</Subject>
     <Body><![CDATA[<html>
 <body style="margin:0;padding:0;">
 <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f4f5f7;padding:24px 0;">
@@ -93,7 +62,7 @@
         <!-- Header bar -->
         <tr>
           <td style="background-color:#0d4f8b;padding:18px 24px;border-radius:4px 4px 0 0;">
-            <span style="color:#ffffff;font-size:18px;font-weight:bold;">Orphan Account Correlation &#8212; Approval Required</span>
+            <span style="color:#ffffff;font-size:18px;font-weight:bold;">Orphan account: your approval is needed</span>
           </td>
         </tr>
 
@@ -148,9 +117,8 @@
           </td>
         </tr>
 
-        <!-- Confidence section: colored badge. $orcScore is a numeric STRING
-             (unpadded, 0-100) so the tier is derived with String methods only -
-             Velocity cannot reliably compare a String against a number. -->
+        <!-- $orcScore is text, and Velocity cannot reliably compare text with a
+             number, so the colour is chosen with String methods. -->
         <tr>
           <td style="padding:12px 24px 0 24px;">
             <table width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:13px;">
@@ -161,11 +129,11 @@
                 <td width="35%" style="padding:8px 12px;border:1px solid #d9dce1;color:#666666;">Score</td>
                 <td style="padding:8px 12px;border:1px solid #d9dce1;">
 #if($orcScore == "100" || ($orcScore.length() == 2 && ($orcScore.startsWith("8") || $orcScore.startsWith("9"))))
-                  <span style="display:inline-block;background-color:#2e7d32;color:#ffffff;padding:3px 10px;border-radius:10px;font-weight:bold;">${orcScore} / 100 &#8212; High</span>
+                  <span style="display:inline-block;background-color:#2e7d32;color:#ffffff;padding:3px 10px;border-radius:10px;font-weight:bold;">${orcScore} / 100 (High)</span>
 #elseif($orcScore.length() == 2 && ($orcScore.startsWith("5") || $orcScore.startsWith("6") || $orcScore.startsWith("7")))
-                  <span style="display:inline-block;background-color:#ef6c00;color:#ffffff;padding:3px 10px;border-radius:10px;font-weight:bold;">${orcScore} / 100 &#8212; Medium</span>
+                  <span style="display:inline-block;background-color:#ef6c00;color:#ffffff;padding:3px 10px;border-radius:10px;font-weight:bold;">${orcScore} / 100 (Medium)</span>
 #else
-                  <span style="display:inline-block;background-color:#c62828;color:#ffffff;padding:3px 10px;border-radius:10px;font-weight:bold;">${orcScore} / 100 &#8212; Low</span>
+                  <span style="display:inline-block;background-color:#c62828;color:#ffffff;padding:3px 10px;border-radius:10px;font-weight:bold;">${orcScore} / 100 (Low)</span>
 #end
                 </td>
               </tr>
@@ -173,6 +141,12 @@
                 <td style="padding:8px 12px;border:1px solid #d9dce1;color:#666666;">Why</td>
                 <td style="padding:8px 12px;border:1px solid #d9dce1;">${orcMatchDetail}</td>
               </tr>
+#if($orcOverrideReason)
+              <tr>
+                <td style="padding:8px 12px;border:1px solid #d9dce1;color:#c62828;">Reason for asking below the match threshold</td>
+                <td style="padding:8px 12px;border:1px solid #d9dce1;">${orcOverrideReason}</td>
+              </tr>
+#end
 #if($orcStrategy)
               <tr>
                 <td style="padding:8px 12px;border:1px solid #d9dce1;color:#666666;">Match strategy</td>
@@ -183,8 +157,8 @@
           </td>
         </tr>
 
-        <!-- Action buttons: both deep-link to the SAME work item page; the
-             decision itself is made there (no unauthenticated action links). -->
+        <!-- Both buttons open the same work item. The decision is made there, so
+             the email contains no link that approves anything by itself. -->
         <tr>
           <td align="center" style="padding:24px 24px 8px 24px;">
             <table cellpadding="0" cellspacing="0" border="0">
@@ -214,13 +188,13 @@
         </tr>
         <tr>
           <td align="center" style="padding:0 24px 16px 24px;font-size:12px;color:#888888;">
-            You will be asked to sign in. The decision is made on the work item page.
+            Both buttons open the work item in IdentityIQ. Sign in there to approve or reject.
           </td>
         </tr>
 
         <tr>
           <td style="padding:12px 24px 20px 24px;border-top:1px solid #e3e6ea;font-size:12px;color:#888888;line-height:1.5;">
-            The account is linked ONLY after you approve; if you reject, nothing changes.
+            If you reject the request, the account stays unlinked.
             This is an automated message from the Orphan Account Correlator.
           </td>
         </tr>
@@ -234,18 +208,16 @@
   </EmailTemplate>
 
   <!--
-      Sent to the admin who initiated the approval request, after the
-      approver has approved or rejected. Variables provided by the
-      Notify Admin step in the workflow: adminDisplayName, nativeIdentity,
+      Sent to the requester when the request is approved, rejected or refused.
+      Variables come from the Notify Admin step: adminDisplayName, nativeIdentity,
       identityDisplayName, decision, outcome, strategy, score, comments.
   -->
   <EmailTemplate name="Orphan Correlation Result">
     <Description>
-      Sent to the requesting admin after the approver approves or rejects
-      an orphan account correlation request.
+      Tells the requester how an orphan account approval request ended.
     </Description>
-    <!-- No <From> - IIQ uses the system sender configured in Global Settings > Notifications -->
-    <Subject>Orphan Correlation ${decision}: ${nativeIdentity} -- ${identityDisplayName}</Subject>
+    <!-- No <From>, so IIQ uses the sender in Global Settings > Notifications. -->
+    <Subject>Orphan account request ${decision}: ${nativeIdentity} for ${identityDisplayName}</Subject>
     <Body><![CDATA[<html>
 <body style="margin:0;padding:0;">
 <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f4f5f7;padding:24px 0;">
@@ -256,14 +228,14 @@
         <!-- Header bar -->
         <tr>
           <td style="background-color:#0d4f8b;padding:18px 24px;border-radius:4px 4px 0 0;">
-            <span style="color:#ffffff;font-size:18px;font-weight:bold;">Orphan Account Correlation &#8212; Decision</span>
+            <span style="color:#ffffff;font-size:18px;font-weight:bold;">Orphan account: result of your request</span>
           </td>
         </tr>
 
         <tr>
           <td style="padding:20px 24px 8px 24px;font-size:14px;line-height:1.5;">
             Hello ${adminDisplayName},<br/><br/>
-            Your orphan account correlation approval request has been actioned.
+            Your request to link an orphan account is complete. The result is below.
           </td>
         </tr>
 
@@ -271,9 +243,9 @@
         <tr>
           <td style="padding:8px 24px 0 24px;">
 #if($decision == "APPROVED")
-            <div style="background-color:#e8f5e9;border:1px solid #2e7d32;color:#2e7d32;padding:12px 16px;border-radius:4px;font-size:14px;font-weight:bold;">APPROVED &#8212; ${outcome}</div>
+            <div style="background-color:#e8f5e9;border:1px solid #2e7d32;color:#2e7d32;padding:12px 16px;border-radius:4px;font-size:14px;font-weight:bold;">APPROVED: ${outcome}</div>
 #else
-            <div style="background-color:#fdecea;border:1px solid #c62828;color:#c62828;padding:12px 16px;border-radius:4px;font-size:14px;font-weight:bold;">${decision} &#8212; ${outcome}</div>
+            <div style="background-color:#fdecea;border:1px solid #c62828;color:#c62828;padding:12px 16px;border-radius:4px;font-size:14px;font-weight:bold;">${decision}: ${outcome}</div>
 #end
           </td>
         </tr>
@@ -307,8 +279,8 @@
 
         <tr>
           <td style="padding:16px 24px 20px 24px;border-top:1px solid #e3e6ea;font-size:12px;color:#888888;line-height:1.5;">
-            If the decision was REJECTED, the account remains uncorrelated and you may wish to
-            investigate further. This is an automated notification from the Orphan Account Correlator.
+            If the request was rejected or refused, the account is still uncorrelated.
+            This is an automated message from the Orphan Account Correlator.
           </td>
         </tr>
 
