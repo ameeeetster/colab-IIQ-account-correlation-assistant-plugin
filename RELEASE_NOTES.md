@@ -30,7 +30,7 @@ A request is refused if the server cannot compute the score. The scores and expl
 
 ### 5. Self-approval
 
-The requester can never own the approval. The plugin skips a manager who is the requester, a workgroup the requester belongs to, and `spadmin` if that account sent the request. If nobody else qualifies, the request is refused and the message says why.
+The plugin never sends an approval to the person who requested it. It skips a manager who is the requester, a workgroup the requester belongs to, and `spadmin` if that account sent the request. If nobody else qualifies, the request is refused and the message says why.
 
 ## Other fixes
 
@@ -48,6 +48,7 @@ Tested on IdentityIQ 8.5 with Java 17, Tomcat 9 and SQL Server 2019. The lab tes
 ## Known limitations
 
 - A scan stops if the user closes the browser tab.
+- The self-approval check runs when the work item is created. The plugin does not check again if the approver forwards the work item to the requester, or if the requester joins the workgroup later.
 - Approvals do not expire. A request stays open until someone decides it.
 - Aggregation never moves an account that the plugin has linked. To correct a wrong link, use Move Account on the identity's Application Accounts page.
 - AngularJS 1.8.3 no longer receives open-source updates. `THIRD-PARTY-NOTICES` describes the risk in this plugin.

@@ -31,7 +31,7 @@ builds and were not released.
 - A request is refused when the score cannot be verified. The score, explanation and
   strategy shown to approvers are computed on the server. The client's values are
   no longer used.
-- The requester can no longer own the approval. The fallback workgroup is skipped
+- Approvals are no longer sent to the requester. The fallback workgroup is skipped
   if the requester belongs to it, and `spadmin` is skipped if they are the
   requester. If nobody else qualifies, the request is refused. The identity check
   ignores case.

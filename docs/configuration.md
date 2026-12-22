@@ -101,7 +101,7 @@ Approval routing is not on the Configure page. The operator picks the approver f
 | Manager levels (2) | Fixed in the plugin code | If the manager is inactive or is the requester, the approval goes to the manager's manager. |
 | Fallback approver workgroup | `Workflow-OrphanCorrelationApproval` object, variable `orcFallbackApproverGroup` (default: `ServiceAccount-Approvers`) | Used when neither manager can approve. It is imported empty. Add members, or nobody will see these approvals or get an email. |
 
-The requester is never the approver. A fallback workgroup they belong to is skipped in favour of `spadmin`, and the request is refused if nobody else qualifies, so give the workgroup at least two members. A plugin upgrade replaces the workflow, so re-apply a custom workgroup name afterwards.
+An approval is never sent to the person who requested it. A fallback workgroup they belong to is skipped in favour of `spadmin`, and the request is refused if nobody else qualifies, so choose workgroup members who do not send requests themselves. This is checked when the work item is created. The plugin does not check again if the approver forwards the work item to the requester, or if the requester joins the workgroup later. A plugin upgrade replaces the workflow, so re-apply a custom workgroup name afterwards.
 
 To use another workgroup, open Debug > Workflow > Workflow-OrphanCorrelationApproval and set the `initializer` of the `orcFallbackApproverGroup` variable to its name.
 

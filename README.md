@@ -24,7 +24,7 @@ Linking accounts:
 - Direct correlation for matches at or above the match threshold
 - Approval by the line manager, the matched identity, or both (the identity confirms first, then the manager approves)
 - If the manager is inactive, the approval goes to the manager's manager, then to a fallback workgroup (default `ServiceAccount-Approvers`, created on install), then to `spadmin`
-- The requester is never the approver. A workgroup they belong to is skipped, and the request is refused if nobody else qualifies
+- An approval is never sent to the person who requested it. A workgroup they belong to is skipped, and the request is refused if nobody else qualifies
 - HTML emails with a link to the work item
 - An IIQ audit event for every correlation, approval request, rejection and refusal
 
